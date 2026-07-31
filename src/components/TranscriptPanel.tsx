@@ -1,0 +1,3 @@
+export function TranscriptPanel({ finalized, interim, onClear }: { finalized: string[]; interim: string; onClear: () => void }) {
+  return <section className="card panel"><div className="panel-heading"><div className="section-title">Spanish transcript</div><button onClick={onClear}>Clear</button></div><div className="transcript" aria-live="polite">{finalized.length === 0 && !interim ? <span className="placeholder">Live Spanish transcript will appear here.</span> : finalized.map((text, i) => <p key={`${i}-${text}`}>{text}</p>)}{interim && <p className="interim">{interim}</p>}</div></section>;
+}

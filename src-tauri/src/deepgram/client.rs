@@ -18,6 +18,12 @@ use tokio_util::sync::CancellationToken;
 pub struct CompletedUtterance {
     pub id: String,
     pub text: String,
+    /// Monotonic timestamp used to measure this completed transcript through UI result.
+    pub completed_at: Instant,
+    /// Wall-clock timestamp retained in logs so it can be correlated with Deepgram events.
+    pub completed_at_unix_ms: u128,
+    /// The listening/display generation in which Deepgram assembled this text.
+    pub display_generation: u64,
 }
 struct UtteranceAssembler {
     segments: Vec<String>,
@@ -44,6 +50,10 @@ impl UtteranceAssembler {
         self.segments.clear();
         (!text.trim().is_empty()).then_some(text)
     }
+    fn clear(&mut self) {
+        self.segments.clear();
+        self.recent.clear();
+    }
 }
 
 pub async fn stream(
@@ -52,13 +62,16 @@ pub async fn stream(
     utterances: mpsc::Sender<CompletedUtterance>,
     settings: UserSettings,
     cancel: CancellationToken,
+    mut generation_updates: tokio::sync::watch::Receiver<u64>,
 ) {
+    let mut display_generation = *generation_updates.borrow();
     let key = match std::env::var("DEEPGRAM_API_KEY") {
         Ok(value) if !value.trim().is_empty() => value,
         _ => {
             emit_error(
                 &app,
                 "Deepgram API key is missing. Add DEEPGRAM_API_KEY to .env.",
+                display_generation,
             );
             return;
         }
@@ -66,10 +79,22 @@ pub async fn stream(
     let mut delay = Duration::from_millis(500);
     let mut assembler = UtteranceAssembler::new();
     while !cancel.is_cancelled() {
+        if generation_updates.has_changed().unwrap_or(false) {
+            let old_generation = display_generation;
+            display_generation = *generation_updates.borrow_and_update();
+            assembler.clear();
+            tracing::info!(
+                old_generation,
+                new_generation = display_generation,
+                pending_buffer_discarded = true,
+                deduplication_ids_cleared = true,
+                "Clear/new listening session reset Deepgram utterance state"
+            );
+        }
         let request = match request(&key, &settings) {
             Ok(value) => value,
             Err(error) => {
-                emit_error(&app, &error.to_string());
+                emit_error(&app, &error.to_string(), display_generation);
                 return;
             }
         };
@@ -77,11 +102,11 @@ pub async fn stream(
         let (socket, _) = match connection {
             Ok(value) => {
                 delay = Duration::from_millis(500);
-                let _ = app.emit("status-changed", serde_json::json!({"status":"listening"}));
+                let _ = app.emit("status-changed", serde_json::json!({"status":"listening", "displayGeneration": display_generation}));
                 value
             }
             Err(error) => {
-                let _ = app.emit("status-changed", serde_json::json!({"status":"reconnecting", "message": format!("Deepgram reconnecting: {error}")}));
+                let _ = app.emit("status-changed", serde_json::json!({"status":"reconnecting", "message": format!("Deepgram reconnecting: {error}"), "displayGeneration": display_generation}));
                 tokio::select! { _ = cancel.cancelled() => break, _ = tokio::time::sleep(delay) => {} }
                 delay = (delay * 2).min(Duration::from_secs(8));
                 continue;
@@ -94,14 +119,23 @@ pub async fn stream(
         let mut disconnected = false;
         while !cancel.is_cancelled() && !disconnected {
             tokio::select! {
-                _ = cancel.cancelled() => {}, _ = keep_alive.tick() => { if writer.send(Message::Text("{\"type\":\"KeepAlive\"}".into())).await.is_err() { disconnected = true; } },
-                _ = fallback.tick() => { if last_final.is_some_and(|at: Instant| at.elapsed() >= Duration::from_millis(settings.utterance_end_ms as u64)) { if let Some(text) = assembler.complete() { send_completed(&utterances, text).await; } last_final = None; } },
+                _ = cancel.cancelled() => {},
+                changed = generation_updates.changed() => {
+                    if changed.is_err() { return; }
+                    let old_generation = display_generation;
+                    display_generation = *generation_updates.borrow_and_update();
+                    assembler.clear();
+                    last_final = None;
+                    tracing::info!(old_generation, new_generation = display_generation, pending_buffer_discarded = true, deduplication_ids_cleared = true, "Clear/new listening session reset Deepgram utterance state");
+                },
+                _ = keep_alive.tick() => { if writer.send(Message::Text("{\"type\":\"KeepAlive\"}".into())).await.is_err() { disconnected = true; } },
+                _ = fallback.tick() => { if last_final.is_some_and(|at: Instant| at.elapsed() >= Duration::from_millis(settings.utterance_end_ms as u64)) { if let Some(text) = assembler.complete() { send_completed(&utterances, text, display_generation).await; } last_final = None; } },
                 frame = frames.recv() => match frame { Some(bytes) => { if writer.send(Message::Binary(bytes.into())).await.is_err() { disconnected = true; } }, None => { let _ = writer.send(Message::Close(None)).await; return; } },
-                message = reader.next() => match message { Some(Ok(Message::Text(raw))) => handle_message(&app, &mut assembler, &utterances, &mut last_final, raw.as_str()).await, Some(Ok(Message::Close(_))) | Some(Err(_)) | None => disconnected = true, _ => {} }
+                message = reader.next() => match message { Some(Ok(Message::Text(raw))) => handle_message(&app, &mut assembler, &utterances, &mut last_final, display_generation, raw.as_str()).await, Some(Ok(Message::Close(_))) | Some(Err(_)) | None => disconnected = true, _ => {} }
             }
         }
         if let Some(text) = assembler.complete() {
-            send_completed(&utterances, text).await;
+            send_completed(&utterances, text, display_generation).await;
         }
     }
 }
@@ -124,6 +158,7 @@ async fn handle_message(
     assembler: &mut UtteranceAssembler,
     utterances: &mpsc::Sender<CompletedUtterance>,
     last_final: &mut Option<Instant>,
+    display_generation: u64,
     raw: &str,
 ) {
     let parsed = match serde_json::from_str::<DeepgramMessage>(raw) {
@@ -147,48 +182,69 @@ async fn handle_message(
                     if is_final {
                         let _ = app.emit(
                             "transcript-final",
-                            serde_json::json!({"text":text, "start":start, "duration":duration}),
+                            serde_json::json!({"text":text, "start":start, "duration":duration, "displayGeneration": display_generation}),
                         );
                         assembler.add(text);
                         *last_final = Some(Instant::now());
                         if speech_final {
                             if let Some(utterance) = assembler.complete() {
-                                send_completed(utterances, utterance).await;
+                                send_completed(utterances, utterance, display_generation).await;
                             }
                             *last_final = None;
                         }
                     } else {
                         let _ = app.emit(
                             "status-changed",
-                            serde_json::json!({"status":"speech_detected"}),
+                            serde_json::json!({"status":"speech_detected", "displayGeneration": display_generation}),
                         );
-                        let _ = app.emit("transcript-interim", serde_json::json!({"text":text}));
+                        let _ = app.emit("transcript-interim", serde_json::json!({"text":text, "displayGeneration": display_generation}));
                     }
                 }
             }
         }
         DeepgramMessage::UtteranceEnd {} => {
             if let Some(text) = assembler.complete() {
-                send_completed(utterances, text).await;
+                send_completed(utterances, text, display_generation).await;
             }
             *last_final = None;
         }
         DeepgramMessage::SpeechStarted {} => {
             let _ = app.emit(
                 "status-changed",
-                serde_json::json!({"status":"speech_detected"}),
+                serde_json::json!({"status":"speech_detected", "displayGeneration": display_generation}),
             );
         }
         DeepgramMessage::Error { description } => emit_error(
             app,
             &description.unwrap_or_else(|| "Deepgram reported an error".into()),
+            display_generation,
         ),
         _ => {}
     }
 }
-async fn send_completed(sender: &mpsc::Sender<CompletedUtterance>, text: String) {
+async fn send_completed(
+    sender: &mpsc::Sender<CompletedUtterance>,
+    text: String,
+    display_generation: u64,
+) {
     let id = uuid::Uuid::new_v4().to_string();
-    match sender.try_send(CompletedUtterance { id, text }) {
+    let completed_at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    tracing::info!(
+        utterance_id = %id,
+        completed_at_unix_ms,
+        display_generation,
+        "Deepgram completed utterance generation recorded"
+    );
+    match sender.try_send(CompletedUtterance {
+        id,
+        text,
+        completed_at: Instant::now(),
+        completed_at_unix_ms,
+        display_generation,
+    }) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
             tracing::warn!("utterance queue full; dropping newest completed utterance")
@@ -196,12 +252,15 @@ async fn send_completed(sender: &mpsc::Sender<CompletedUtterance>, text: String)
         Err(mpsc::error::TrySendError::Closed(_)) => {}
     }
 }
-fn emit_error(app: &AppHandle, message: &str) {
+fn emit_error(app: &AppHandle, message: &str, display_generation: u64) {
     tracing::warn!(%message, "Deepgram failure");
-    let _ = app.emit("deepgram-error", serde_json::json!({"message":message}));
+    let _ = app.emit(
+        "deepgram-error",
+        serde_json::json!({"message":message, "displayGeneration": display_generation}),
+    );
     let _ = app.emit(
         "status-changed",
-        serde_json::json!({"status":"error", "message":message}),
+        serde_json::json!({"status":"error", "message":message, "displayGeneration": display_generation}),
     );
 }
 

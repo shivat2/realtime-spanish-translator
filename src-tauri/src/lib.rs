@@ -2,7 +2,7 @@ mod app_state;
 mod audio;
 mod commands;
 mod deepgram;
-mod openai;
+pub mod openai;
 
 use app_state::AppState;
 use tauri::Manager;
@@ -30,6 +30,7 @@ pub fn run() {
             commands::regenerate_reply,
             commands::process_utterance,
             commands::save_settings,
+            commands::reset_personal_context,
             commands::load_settings,
             commands::clear_conversation,
             commands::add_user_turn

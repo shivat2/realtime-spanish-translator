@@ -61,6 +61,17 @@ function App() {
     setMessage(String(error));
   }, []);
 
+  const finishCapture = useCallback(() => {
+    activeCapture.current = undefined;
+    setSessionActive(false);
+    setInputs(idleInputs);
+    setInterim({});
+  }, []);
+
+  useTauriEvents<{ captureId: string }>("capture-stopped", useCallback(event => {
+    if (event.captureId === activeCapture.current) finishCapture();
+  }, [finishCapture]));
+
   const refreshDevices = useCallback(async () => {
     const [outputs, mics] = await Promise.allSettled([
       invoke<AudioDevice[]>("get_audio_devices", { source: "system" }),
@@ -218,10 +229,7 @@ function App() {
     setBusy(true);
     try {
       await invoke("stop_listening");
-      activeCapture.current = undefined;
-      setSessionActive(false);
-      setInputs(idleInputs);
-      setInterim({});
+      finishCapture();
     } catch (error) {
       showError(error);
     } finally {
@@ -321,6 +329,8 @@ function App() {
   });
 
   const activeInputs = Object.values(inputs).filter(input => input.status === "starting" || input.status === "capturing");
+  const audioCapture = diagnosticActive || activeInputs.some(input => input.status === "capturing") ? "active"
+    : activeInputs.length ? "starting" : "off";
   const status: ConnectionStatus = processing ? "processing"
     : activeInputs.some(input => input.connection === "speech_detected") ? "speech_detected"
     : activeInputs.some(input => input.connection === "listening") ? "listening"
@@ -329,7 +339,7 @@ function App() {
     : sessionActive ? "connecting" : "idle";
 
   return <main>
-    <Header status={status} onSettings={() => setShowSettings(true)} knowledgeOpen={knowledgeOpen}
+    <Header status={status} audioCapture={audioCapture} onSettings={() => setShowSettings(true)} knowledgeOpen={knowledgeOpen}
       onKnowledge={() => { setInspectKnowledgeId(undefined); setKnowledgeOpen(open => !open); }} />
     {configuration && !configuration.deepgramAvailable && <div className="warning">Deepgram API key is missing. You can still run the WAV test.</div>}
     {configuration && !configuration.openaiAvailable && <div className="warning">OpenAI API key is missing. Response generation is disabled.</div>}

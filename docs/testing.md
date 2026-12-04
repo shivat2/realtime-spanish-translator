@@ -225,6 +225,60 @@ The latest system-audio replay passed four of five primary checks, including the
 
 The localhost Responses tests exercise real import into a temporary repository, SQLite reopen, the technical worker, context budgeting, and the shared OpenAI request serializer. The captured HTTP bodies assert verbatim mixed-metric sentences from two projects, direct and contextual latency, Results 1 and 2 at a 256-token estimate budget, and an exact measurement at the end of a long standalone paragraph. The suite also covers similar evidence in an unrelated project, an unknown database, a planned feature, general questions without excerpts, and disabled excerpt sharing. Mock answers exercise the stream without evaluating the live model's reading of the evidence.
 
+## Named-project evaluation
+
+The offline test opens the specified SQLite database read-only, snapshots it to a temporary directory, forces keyword-only retrieval in the copy, and runs the real Technical English worker against a localhost Responses endpoint. The test retains existing collection and sharing settings. Set `TECHNICAL_KNOWLEDGE_EVALUATION_FILES` to optionally import additional Markdown into Personal in the temporary copy. The harness reports pass or fail per query, the resolved entities, selected source IDs and sections, request evidence hashes, elapsed retrieval time, and missing required phrases.
+
+```powershell
+Set-Location src-tauri
+$env:TECHNICAL_KNOWLEDGE_EVALUATION_DB = Join-Path $env:LOCALAPPDATA 'com.steks.spanish-call-assistant\knowledge.sqlite3'
+# Optional. Use the actual absolute paths for any sources missing from the index.
+# $env:TECHNICAL_KNOWLEDGE_EVALUATION_FILES = 'C:\fixtures\distributed_training_engine_rag.md;C:\fixtures\NBA_Player_Impact_RAG_Knowledge_Base.md'
+$env:TECHNICAL_KNOWLEDGE_EVALUATION_RESULTS = '5'
+cargo test realistic_knowledge_request_evaluation -- --ignored --nocapture
+```
+
+Set `TECHNICAL_KNOWLEDGE_EVALUATION_STRICT=1` to fail the run if any expected source or evidence is missing. Optional `TECHNICAL_KNOWLEDGE_DEBUG_EVIDENCE=1` prints the exact serialized excerpts locally in this explicitly invoked test. For normal app traces, use `TECHNICAL_KNOWLEDGE_DEBUG=1` to see metadata, aliases, candidate scores and source IDs. The app requires both flags before printing exact authorized excerpts.
+
+The available real corpus comprised `Forge.md` from the Windows index plus the original `distributed_training_engine_rag.md` and `NBA_Player_Impact_RAG_Knowledge_Base.md` files imported into the temporary snapshot. The older six-document index and the Constellation Space source were unavailable. The table shows the first serialized excerpt and one measured local retrieval duration at Results 1. The same eight cases passed the request checks at Results 3 and 5. The values below are evidence captured in localhost requests. Live answer generation was outside this replay.
+
+| Question | Expected → resolved | First evidence serialized and required qualification | Local ms | Result |
+| --- | --- | --- | ---: | --- |
+| What throughput did Forge achieve? | Forge → Forge | `Forge.md` 309, **Project scope, reported capabilities and benchmark evidence**. Reported over 1,000 tasks/s with 20 workers. Workload, rate definition and baseline are unknown. | 6.71 | Pass |
+| How quickly did Forge recover from a leader failure? | Forge → Forge | `Forge.md` 309. Reported leader failover under 3 seconds during chaos testing. Timing boundaries and distributions are unknown. | 11.03 | Pass |
+| What was Forge's task recovery time? | Forge → Forge | `Forge.md` 309. Reported task recovery under 5 seconds, with the same measurement caveats. | 10.56 | Pass |
+| What was its scheduling p95 latency? | Forge → Forge, inherited | `Forge.md` 344, **Logical completion counting and p95 scheduling latency**. Proposed Prometheus calculation with unverified measurement procedure. No observed p95 in this excerpt. | 8.99 | Pass |
+| What database does Forge use? | Forge → Forge | `Forge.md` 361, **Unknown implementation details and evidence verification checklist**. WAL and snapshot backend require confirmation. | 6.53 | Pass |
+| How does Forge prevent stale worker completions? | Forge → Forge | `Forge.md` 333, **Stale worker results, generation fencing and duplicate execution**. Reject stale assignment generations in the authoritative state transition. Source labels this a proposed design and the exact implementation unknown. | 10.21 | Pass |
+| What does Constellation Space do? | Constellation Space → no entity | No excerpt. The corresponding source was absent from the available corpus. | 6.05 | Unresolved expected entity |
+| How does my NBA project use Kalman filtering? | NBA → NBA Player Impact and Performance Modeling | `NBA_Player_Impact_RAG_Knowledge_Base.md` 416, **Dynamic production model: Kalman filtering**. Selected the local Kalman production-model evidence. | 7.36 | Pass |
+| What is a binary search tree? | General → no entity | No private excerpt. | 5.83 | Pass |
+
+The deterministic request tests add an independent company fixture, ambiguous aliases, punctuation and case variants, user-configured aliases, related documents, cross-project comparison, an ambiguous follow-up, distractors that fill the old FTS pool, and all three original filenames. They verify that a renamed file retains its declared identity, the v3 migration retains chunk IDs and hashes, and disabling sharing yields no private request evidence.
+
+### Windows live named-project replay
+
+1. Start `npm run tauri dev`. Schema migration 4 runs on first database access. The existing Forge index can be used directly. If the collection currently contains only `Forge.md`, add the other original source files you want included in this replay, including the Constellation Space source when available.
+2. In **Knowledge Base**, select the relevant collection, enable **Send matched excerpts and project facts**, keep embeddings off, and save **Results** set to 1. In **Technical English**, ask the nine questions in the table in order. Verify **Answer sources** and the actual answer, especially the reported throughput and failover qualifiers. The database and p95 answers should identify what the retrieved evidence cannot establish.
+3. Repeat the throughput and failover questions at Results 3 and 5. Try the full project names and natural aliases **Forge Distributed Job Execution Platform**, **NBA model**, **NBA Player Impact Model** and **Distributed Training Engine**. Revoke excerpt sharing, save, and ask again to verify zero injected excerpts. Restore your preferred settings.
+
+## Windows window and system tray replay
+
+Windows smoke tests exercised a normal graphical launch, native minimize and close messages, and the tray left-click callback. The Rust and frontend tests cover preference reloads, stale capture-stop events, dual-source indicator updates, and draining tracked workers before exit. The following replay covers the Explorer taskbar and menu interactions and real listening while minimized.
+
+1. Run `npm run tauri dev` on the Windows desktop. Locate **Technical Call Assistant** in the notification area. On Windows 11, check the **Show hidden icons** arrow and move the assistant icon onto the taskbar notification area if you want the active capture badge continuously visible. Right-click the icon to see **Show**, **Hide**, **Stop Capture**, **Quit**, and the capture status. With capture idle, **Stop Capture** is disabled and both capture statuses read **off**.
+2. Open **Settings → Window**. With **Show in taskbar**, **Minimize to tray**, and **Always on top** enabled, select **Save settings**. Verify the taskbar button while the window is shown. Use the title bar minimize button and confirm the window moves to the tray. Left-click the tray icon and verify the window returns and gains focus. Repeat with the tray menu **Hide** and **Show**.
+3. Disable **Minimize to tray** and leave **Show in taskbar** enabled. Save, minimize, and restore via the taskbar. Then disable **Show in taskbar** and **Always on top**, save, and confirm the window stays visible without its own taskbar button. Minimize and restore via the tray. Quit and relaunch, verify all three settings stayed off, and check that the window still opens. Restore your preferred settings.
+4. Select **Technical English** and **System audio**. Start listening and check **Audio capture active** and **Screen capture off** in the window. Minimize, confirm the red capture badge and the active audio status in the tray tooltip or menu, then play a test question through the selected output. Restore and verify the transcript and answer continued while minimized. Repeat with a Spanish utterance in **Spanish** mode and verify the transcript and translation. If testing the microphone, explicitly enable it in Technical English and confirm the badge stays active while either source is capturing.
+5. During capture, hide the window and select **Stop Capture** in the tray. Restore and verify that **Start listening** is available, the transcript remains visible, and new test audio produces no new transcript. The badge clears as the audio sources stop. Repeat with an active capture and select **Quit**. Relaunch and repeat using the title bar **X**. Both exit paths should terminate the process and remove the tray icon. The terminal should report `Audio workers stopped before application exit`. Test the same exit paths during the local five-second WAV diagnostic if you use it.
+
+### Share one window in a meeting
+
+- In **Microsoft Teams**, choose **Share → Window** and select the application you want participants to see. Verify the presentation indicator and use **Stop sharing** when finished. [Teams window sharing](https://support.microsoft.com/en-us/teams/meetings/present-content-in-microsoft-teams-meetings)
+- In **Zoom**, choose **Share**, select the specific open application window in the picker, and confirm **Share**. Verify the shared content using the meeting's sharing controls and choose **Stop Share** when finished. [Zoom window sharing](https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0060596)
+
+Use the meeting's sharing controls and follow its participant and organizer rules. A full-desktop share can include any visible assistant window. The taskbar and tray settings control local window placement. **Screen capture off** in the assistant refers to the assistant's own capture status. The meeting client displays its own sharing status.
+
 The localhost regression fixtures capture the actual Responses payload. They assert exact assembled questions, source provenance, question revision, measurement and planned-status evidence, and privacy behavior under unrelated questions, revocation, collection exclusion, restart and cancellation. The original synthetic fixture is retained. A separate one-result fixture includes the verified benchmark sentence and competing throughput sections.
 
 `cargo fmt`, `cargo check`, `cargo test`, `cargo clippy --all-targets`, `npm test` and `npm run build` passed. Rust reported 100 passed and two ignored by default. The retrieval benchmark passed separately, and the opt-in credential test remained skipped. Clippy reported five existing warnings. All six frontend tests passed. The Windows startup smoke check enumerated two outputs and one microphone. The patched live audio and provider replay remains pending.

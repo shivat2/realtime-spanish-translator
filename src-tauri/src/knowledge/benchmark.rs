@@ -7,11 +7,35 @@ pub(crate) enum Metric {
     Latency,
     Throughput,
     Both,
+    LeaderFailover,
+    TaskRecovery,
 }
 
 impl Metric {
     pub(crate) fn requested(question: &str) -> Option<Self> {
         let lower = question.to_lowercase();
+        if [
+            "how quickly",
+            "how fast",
+            "how long",
+            "time",
+            "seconds",
+            "latency",
+        ]
+        .iter()
+        .any(|cue| lower.contains(cue))
+        {
+            if lower.contains("leader")
+                && ["failover", "failure", "recover"]
+                    .iter()
+                    .any(|cue| lower.contains(cue))
+            {
+                return Some(Self::LeaderFailover);
+            }
+            if lower.contains("task recovery") {
+                return Some(Self::TaskRecovery);
+            }
+        }
         let words = lower.split(|ch: char| !ch.is_alphanumeric());
         let latency = words
             .clone()
@@ -43,6 +67,31 @@ impl Metric {
             .find(|sentence| self.matches(sentence))
     }
 
+    fn reported_paragraph(self, text: &str) -> Option<&str> {
+        text.split("\n\n").map(str::trim).find(|paragraph| {
+            let lower = paragraph.to_lowercase();
+            let label = lower.trim_start_matches('*');
+            (label.starts_with("reported_result:") || label.starts_with("reported result:"))
+                && self.sentence(paragraph).is_some()
+        })
+    }
+
+    pub(super) fn excerpt(self, text: &str) -> Option<&str> {
+        self.reported_paragraph(text)
+            .or_else(|| self.sentence(text))
+    }
+
+    pub(super) fn strength(self, text: &str) -> u8 {
+        if let Some(paragraph) = self.reported_paragraph(text) {
+            return if paragraph.to_lowercase().contains("unknown") {
+                3
+            } else {
+                2
+            };
+        }
+        u8::from(self.sentence(text).is_some())
+    }
+
     fn matches(self, sentence: &str) -> bool {
         // Require an actual value rather than mistaking the digits in p95 for a value.
         if !sentence
@@ -52,6 +101,9 @@ impl Metric {
             return false;
         }
         let lower = sentence.to_lowercase();
+        if lower.contains("illustrative_example") || lower.contains("not a measured") {
+            return false;
+        }
         let mut previous_was_number = false;
         let has_unit = lower
             .split(|ch: char| !ch.is_alphanumeric())
@@ -102,6 +154,8 @@ impl Metric {
             Self::Latency => latency,
             Self::Throughput => throughput,
             Self::Both => latency && throughput,
+            Self::LeaderFailover => lower.contains("leader failover") && has_unit,
+            Self::TaskRecovery => lower.contains("task recovery") && has_unit,
         }
     }
 }

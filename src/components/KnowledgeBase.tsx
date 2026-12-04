@@ -6,7 +6,7 @@ import type { KnowledgeSource } from "../types";
 type Collection = { id: number; name: string };
 type Document = { id: number; title: string; kind: string; path: string | null; modifiedMs: number | null;
   contentHash: string; indexStatus: string; chunkCount: number; embeddingModels: string | null; collectionIds: number[] };
-type Project = { id: number | null; collectionId: number; name: string; description: string };
+type Project = { id: number | null; collectionId: number; name: string; description: string; aliases?: string[] };
 type Fact = { id: number | null; projectId: number; category: string; label: string; value: string; status: string;
   verified: boolean; documentId: number | null; locator: string; conflict: boolean };
 type Selection = { collectionIds: number[]; shareContext: boolean; semantic: boolean;
@@ -297,6 +297,8 @@ function Projects({ library, collectionId, mutate, busy }: { library?: Library; 
       void mutate({ action: "save_project", project }).then(ok => { if (ok) setDraft(undefined); });
     }}>
       <label>Project name<input required maxLength={120} value={project.name} onChange={event => update({ name: event.target.value })} /></label>
+      <label>Project aliases (one per line)<textarea rows={2} value={project.aliases?.join("\n") ?? ""}
+        onChange={event => update({ aliases: event.target.value.split("\n") })} /></label>
       <label>Description<textarea rows={2} maxLength={2000} value={project.description} onChange={event => update({ description: event.target.value })} /></label>
       <label>Project collection<select value={project.collectionId} onChange={event => update({ collectionId: Number(event.target.value) })}>
         <option value={0}>Choose collection</option>

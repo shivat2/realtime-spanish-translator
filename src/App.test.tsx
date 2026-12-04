@@ -76,10 +76,54 @@ it("keeps the microphone opt-in, separates simultaneous transcripts, and fences 
   expect(screen.queryByText("Stale")).toBeNull();
 
   emit("audio-connection", { captureId, source: "system", status: "reconnecting" });
-  fireEvent.click(stop);
+  emit("capture-state", { captureId, source: "system", state: "capturing", format: "PCM" });
+  expect(screen.getByText("Audio capture active")).toBeTruthy();
+  expect(screen.getByText("Screen capture off")).toBeTruthy();
+  emit("capture-stopped", { captureId: "previous-capture" });
+  expect(screen.getByRole("button", { name: "Stop listening" })).toBeTruthy();
+  emit("capture-stopped", { captureId });
   await screen.findByRole("button", { name: "Start listening" });
+  expect(screen.getByText("Audio capture off")).toBeTruthy();
   emit("transcript-final", { ...transcript, source: "microphone", text: "Late transcript" });
   expect(screen.queryByText("Late transcript")).toBeNull();
+});
+
+it("saves the window preferences and restores the persisted choices on reload", async () => {
+  let saved = defaultSettings;
+  const unavailable = { fromEnvironment: false, inWindows: false, windowsError: null };
+  tauri.listen.mockResolvedValue(() => undefined);
+  tauri.invoke.mockImplementation(async (name, args) => {
+    switch (name) {
+      case "get_audio_devices": return [];
+      case "get_configuration_status": return {
+        deepgramAvailable: false, openaiAvailable: false,
+        deepgramCredential: unavailable, openaiCredential: unavailable,
+      };
+      case "load_settings": return saved;
+      case "save_settings": saved = args.settings; return;
+      default: throw new Error("Unexpected command " + name);
+    }
+  });
+  render(<App />);
+  await screen.findByText(/Deepgram API key is missing/);
+  fireEvent.click(screen.getByRole("button", { name: "Open settings" }));
+  for (const name of ["Show in taskbar", "Minimize to tray", "Always on top"]) {
+    const checkbox = screen.getByRole("checkbox", { name }) as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    fireEvent.click(checkbox);
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+  await waitFor(() => expect(screen.queryByRole("checkbox", { name: "Show in taskbar" })).toBeNull());
+  expect(tauri.invoke).toHaveBeenCalledWith("save_settings", {
+    settings: expect.objectContaining({ showInTaskbar: false, minimizeToTray: false, alwaysOnTop: false }),
+  });
+  cleanup();
+  render(<App />);
+  await screen.findByText(/Deepgram API key is missing/);
+  fireEvent.click(screen.getByRole("button", { name: "Open settings" }));
+  for (const name of ["Show in taskbar", "Minimize to tray", "Always on top"]) {
+    expect((screen.getByRole("checkbox", { name }) as HTMLInputElement).checked).toBe(false);
+  }
 });
 
 it("renders a delayed mock provider's Markdown, code and math before its completion event", async () => {

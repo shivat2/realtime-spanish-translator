@@ -6,6 +6,7 @@ mod deepgram;
 mod knowledge;
 pub mod openai;
 mod technical;
+mod window_management;
 
 use app_state::AppState;
 use tauri::Manager;
@@ -53,11 +54,10 @@ pub fn run() {
             let state = app.state::<std::sync::Arc<AppState>>();
             let generations = state.generation_updates.subscribe();
             app.manage(technical::Handle::attach(app.handle().clone(), generations));
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_always_on_top(true);
-            }
+            window_management::setup(app)?;
             Ok(())
         })
+        .on_window_event(window_management::on_window_event)
         .run(tauri::generate_context!())
         .expect("error while running Technical Call Assistant");
 }

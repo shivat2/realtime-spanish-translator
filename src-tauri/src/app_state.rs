@@ -1,8 +1,11 @@
 use crate::credentials::{CredentialStatus, Provider};
 use crate::{commands::ListeningStatus, openai::models::UserSettings};
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{atomic::AtomicBool, Arc},
+};
 use tokio::sync::{watch, Mutex};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -43,7 +46,9 @@ pub struct AppState {
     /// Keep what the remote speaker said separate from facts the user has confirmed.
     pub remote_conversation: Mutex<VecDeque<ConversationTurn>>,
     pub confirmed_user_turns: Mutex<VecDeque<ConversationTurn>>,
-    pub cancellation: Mutex<Option<CancellationToken>>,
+    pub capture: Mutex<Option<CaptureSession>>,
+    pub capture_tasks: TaskTracker,
+    pub quitting: AtomicBool,
     pub remote_requests: Mutex<RemoteRequestState>,
     /// The single authoritative display/listening-session generation.  Clear
     /// advances it once and notifies every long-lived pipeline task so it can
@@ -60,11 +65,19 @@ impl AppState {
             settings: Mutex::new(UserSettings::default()),
             remote_conversation: Mutex::new(VecDeque::new()),
             confirmed_user_turns: Mutex::new(VecDeque::new()),
-            cancellation: Mutex::new(None),
+            capture: Mutex::new(None),
+            capture_tasks: TaskTracker::new(),
+            quitting: AtomicBool::new(false),
             remote_requests: Mutex::new(RemoteRequestState::default()),
             generation_updates,
         })
     }
+}
+
+pub struct CaptureSession {
+    pub id: Uuid,
+    pub cancel: CancellationToken,
+    pub diagnostic: bool,
 }
 
 #[cfg(test)]

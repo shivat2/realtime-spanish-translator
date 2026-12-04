@@ -1,7 +1,8 @@
 use super::*;
 use crate::knowledge::tests::{
-    delete_regression_document, import_regression_file, save_regression_selection,
-    set_regression_context_limits, set_regression_top_k,
+    delete_regression_document, evaluation_keyword_selection, evaluation_sections,
+    import_regression_file, save_regression_selection, set_regression_context_limits,
+    set_regression_top_k,
 };
 use serde_json::Value;
 use tokio::{
@@ -27,6 +28,162 @@ The benchmark measured 7.3 ms p95 scheduling latency.
 # Roadmap
 Dynamic worker rebalancing is planned and has yet to be implemented.
 ";
+
+#[tokio::test]
+#[ignore = "runs an offline localhost evaluation against a user-specified SQLite snapshot"]
+async fn realistic_knowledge_request_evaluation() {
+    let original = std::env::var_os("TECHNICAL_KNOWLEDGE_EVALUATION_DB")
+        .expect("Set TECHNICAL_KNOWLEDGE_EVALUATION_DB to the knowledge database path.");
+    let folder = tempfile::tempdir().unwrap();
+    let snapshot = folder.path().join("evaluation.sqlite3");
+    let source =
+        rusqlite::Connection::open_with_flags(original, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    source
+        .execute("VACUUM main INTO ?1", [snapshot.to_str().unwrap()])
+        .unwrap();
+    drop(source);
+    let knowledge = Knowledge::new(snapshot);
+    evaluation_keyword_selection(&knowledge).await;
+    if let Some(files) = std::env::var_os("TECHNICAL_KNOWLEDGE_EVALUATION_FILES") {
+        for path in std::env::split_paths(&files) {
+            if !path.as_os_str().is_empty() {
+                import_regression_file(&knowledge, &path).await;
+            }
+        }
+    }
+    if let Ok(top_k) = std::env::var("TECHNICAL_KNOWLEDGE_EVALUATION_RESULTS") {
+        set_regression_top_k(&knowledge, top_k.parse().unwrap()).await;
+    }
+    let capture = capture();
+    let mut worker = Harness::start(knowledge, capture).await;
+    let mut previous: Option<&str> = None;
+    let exact = std::env::var("TECHNICAL_KNOWLEDGE_DEBUG_EVIDENCE").as_deref() == Ok("1");
+    let mut failures = 0;
+    for (question, expected_project, required) in [
+        (
+            "What throughput did Forge achieve?",
+            "Forge",
+            &["1,000 tasks", "20 workers", "reportedly", "UNKNOWN"][..],
+        ),
+        (
+            "How quickly did Forge recover from a leader failure?",
+            "Forge",
+            &[
+                "leader failover",
+                "under 3 seconds",
+                "reportedly",
+                "UNKNOWN",
+            ][..],
+        ),
+        (
+            "What was Forge's task recovery time?",
+            "Forge",
+            &["task recovery", "under 5 seconds", "reportedly", "UNKNOWN"][..],
+        ),
+        (
+            "What was its scheduling p95 latency?",
+            "Forge",
+            &["scheduling p95", "unverified"][..],
+        ),
+        (
+            "What database does Forge use?",
+            "Forge",
+            &["wal", "backend", "confirm"][..],
+        ),
+        (
+            "How does Forge prevent stale worker completions?",
+            "Forge",
+            &["generation", "proposed_design", "unknown"][..],
+        ),
+        (
+            "What does Constellation Space do?",
+            "Constellation Space",
+            &["Constellation Space"][..],
+        ),
+        (
+            "How does my NBA project use Kalman filtering?",
+            "NBA",
+            &["Kalman", "NBA"][..],
+        ),
+        ("What is a binary search tree?", "", &[][..]),
+    ] {
+        let started = Instant::now();
+        let local = worker
+            .knowledge
+            .generation_grounding(question, previous, &CancellationToken::new())
+            .await
+            .unwrap();
+        let retrieval_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            !local.report.embedding_permission,
+            "Evaluation requires keyword-only saved settings."
+        );
+        let payload = worker.question(capture.id, question, false).await;
+        let evidence = payload["untrusted_knowledge_evidence"]["evidence"].as_array();
+        let selected = evidence
+            .into_iter()
+            .flatten()
+            .map(|item| &item["source"])
+            .collect::<Vec<_>>();
+        let sections = evaluation_sections(
+            &worker.knowledge,
+            selected
+                .iter()
+                .filter_map(|source| source["chunkId"].as_i64())
+                .collect(),
+        )
+        .await;
+        let serialized = evidence
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let missing = required
+            .iter()
+            .filter(|term| !serialized.to_lowercase().contains(&term.to_lowercase()))
+            .collect::<Vec<_>>();
+        let resolved = local.report.resolved_entities.iter().any(|name| {
+            name.to_lowercase()
+                .contains(&expected_project.to_lowercase())
+        });
+        let pass = if expected_project.is_empty() {
+            selected.is_empty()
+        } else {
+            resolved && !selected.is_empty() && missing.is_empty()
+        };
+        failures += usize::from(!pass);
+        let failure = if pass {
+            None
+        } else if expected_project.is_empty() {
+            Some("unexpected_private_context")
+        } else if !resolved {
+            Some("unresolved_expected_entity")
+        } else if selected.is_empty() {
+            Some("no_serialized_evidence")
+        } else {
+            Some("required_evidence_missing")
+        };
+        println!(
+            "{}",
+            json!({
+                "question": question, "expectedProject": expected_project, "retrievalMs": retrieval_ms,
+                "keywordCandidates": local.report.keyword_candidates, "outcome": local.report.outcome,
+            "reason": local.report.reason, "resolvedProjects":local.report.resolved_entities,
+            "sources": selected, "sections": sections, "requiredEvidence":required, "missingEvidence":missing,
+                "evidenceBytes":serialized.len(), "evidenceSha256":crate::knowledge::content_hash(serialized.as_bytes()),
+            "serializedEvidence": exact.then_some(serialized), "pass":pass, "failureCategory":failure, "generation": "localhost mock"
+            })
+        );
+        if !crate::knowledge::contextual(question) {
+            previous = Some(question);
+        }
+    }
+    if std::env::var("TECHNICAL_KNOWLEDGE_EVALUATION_STRICT").as_deref() == Ok("1") {
+        assert_eq!(failures, 0, "offline retrieval evaluation failures");
+    }
+}
 
 async fn receive<T>(receiver: &mut mpsc::UnboundedReceiver<T>) -> T {
     tokio::time::timeout(Duration::from_secs(10), receiver.recv())
@@ -268,6 +425,230 @@ fn assert_grounded(payload: &Value, expected: &[&str]) {
             "a requested fact was missing from the HTTP payload: {term}"
         );
     }
+}
+
+fn wire_evidence(payload: &Value) -> &Vec<Value> {
+    payload["untrusted_knowledge_evidence"]["evidence"]
+        .as_array()
+        .unwrap_or_else(|| panic!("No request evidence for {}", payload["question"]))
+}
+
+const FORGE_REPORT: &str = "**REPORTED_RESULT:** Forge reportedly exceeded 1,000 tasks per second with 20 workers. Forge reportedly achieved coordinator leader failover in under 3 seconds and task recovery in under 5 seconds during chaos testing. The throughput workload and recovery start/end events are UNKNOWN.";
+
+#[tokio::test]
+async fn named_projects_from_realistic_markdown_ground_the_wire_at_results_1_3_and_5() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("knowledge.sqlite3");
+    let kb = Knowledge::new(db.clone());
+    save_regression_selection(&kb, vec![1], true).await;
+    let forge = format!(concat!(
+        "---\ndocument_id: forge-technical-reference\ndocument_type: project_technical_reference\n",
+        "project_name: Forge — Distributed Job Execution Platform\n",
+        "project_aliases:\n  - Forge\n  - Forge distributed job execution platform\n",
+        "technologies: [Go, Kubernetes, gRPC, Raft]\nverification_status: unverified\n---\n",
+        "# Forge — Distributed Job Execution Platform\nScope of a distributed scheduler.\n",
+        "## Forge: Project scope, reported capabilities and benchmark evidence\n\n",
+        "| Metric | Reported result |\n| Leader failover | Under 3 seconds |\n\n{}\n",
+        "## Forge: Stale worker results, generation fencing and duplicate execution\n",
+        "**Evidence status:** PROPOSED_DESIGN. Exact implementation is UNKNOWN. The reference design rejects completions for a stale assignment generation.\n"
+    ), FORGE_REPORT);
+    let forge_id = import_fixture(dir.path(), &kb, "Forge_RAG_Knowledge_Base.md", &forge).await;
+    import_fixture(
+        dir.path(),
+        &kb,
+        "scheduler-appendix.md",
+        concat!(
+            "---\nproject_name: Forge — Distributed Job Execution Platform\n---\n",
+            "# System design\nThe archive TTL is 73 hours.\n"
+        ),
+    )
+    .await;
+    import_fixture(dir.path(), &kb, "NBA_Player_Impact_RAG_Knowledge_Base.md", concat!(
+        "---\ndocument_id: nba-player-impact-technical-reference\nproject_name: NBA Player Impact and Performance Modeling\n",
+        "project_aliases: ['NBA Player Impact Model', \"NBA Player Impact and Game Prediction Model\"]\n---\n",
+        "# NBA Player Impact and Performance Modeling\n## Kalman filtering\nThe model recursively updates latent player production from observed performance using a Kalman filter.\n"
+    )).await;
+    import_fixture(dir.path(), &kb, "distributed_training_engine_rag.md", concat!(
+        "---\nproject_name: Distributed Deep Learning Training Engine\nproject_aliases:\n  - Distributed Training Engine\n",
+        "technologies:\n  - Python\n  - C++\ndomains:\n  - fault tolerance\n---\n",
+        "# Distributed Deep Learning Training Engine\n## Gradient synchronization\n",
+        "The engine uses ring all-reduce to synchronize gradients.\n"
+    )).await;
+    import_fixture(dir.path(), &kb, "organization-profile.md", concat!(
+        "---\ncompany_name: Constellation Space\ncompany_aliases: [Constellation]\ntitle: Operations profile\n---\n",
+        "# Company summary\nConstellation Space designs orbital mission planning software in this synthetic test.\n"
+    )).await;
+    let decoys = (0..75).map(|index| format!(
+        "## Leader failure recovery throughput test {index}\nA different project reached 900,000 tasks per second; leader failover was never measured.\n"
+    )).collect::<String>();
+    import_fixture(
+        dir.path(),
+        &kb,
+        "Other.md",
+        &format!(
+            "---\nproject_name: Other Execution Platform\nproject_aliases: [Other]\n---\n{decoys}"
+        ),
+    )
+    .await;
+    drop(kb);
+    let session = capture();
+    let mut worker = Harness::start(Knowledge::new(db), session).await;
+
+    for top_k in [1, 3, 5] {
+        set_regression_top_k(&worker.knowledge, top_k).await;
+        for question in [
+            "What throughput did Forge achieve?",
+            "How quickly did forge recover from a leader failure?",
+            "What was its task recovery time?",
+            "What throughput did Forge Distributed Job Execution Platform achieve?",
+        ] {
+            let payload = worker.question(session.id, question, true).await;
+            let evidence = wire_evidence(&payload);
+            assert!(
+                evidence[0]["text"].as_str().unwrap().contains(FORGE_REPORT),
+                "{question}"
+            );
+            assert_eq!(
+                evidence[0]["source"]["title"],
+                "Forge_RAG_Knowledge_Base.md"
+            );
+            assert!(evidence
+                .iter()
+                .all(|item| item["source"]["title"] != "Other.md"));
+        }
+    }
+
+    for (question, title, expected) in [
+        (
+            "What is Forge's archive TTL?",
+            "scheduler-appendix.md",
+            "73 hours",
+        ),
+        (
+            "How does my NBA project use Kalman filtering?",
+            "NBA_Player_Impact_RAG_Knowledge_Base.md",
+            "latent player production",
+        ),
+        (
+            "How does the NBA model use Kalman filtering?",
+            "NBA_Player_Impact_RAG_Knowledge_Base.md",
+            "latent player production",
+        ),
+        (
+            "Tell me about NBA Player Impact Model.",
+            "NBA_Player_Impact_RAG_Knowledge_Base.md",
+            "latent player production",
+        ),
+        (
+            "How does Distributed Training Engine synchronize gradients?",
+            "distributed_training_engine_rag.md",
+            "ring all-reduce",
+        ),
+        (
+            "What does Constellation Space do?",
+            "organization-profile.md",
+            "orbital mission planning software",
+        ),
+    ] {
+        let payload = worker.question(session.id, question, false).await;
+        assert!(
+            wire_evidence(&payload)
+                .iter()
+                .any(|item| item["source"]["title"] == title
+                    && item["text"].as_str().unwrap().contains(expected)),
+            "{question}"
+        );
+    }
+    for question in [
+        "What is a binary search tree?",
+        "Explain system design.",
+        "Does Python support async functions?",
+        "How can I forge steel?",
+        "How does my unknown project use Kalman filtering?",
+    ] {
+        assert!(
+            worker.question(session.id, question, false).await["untrusted_knowledge_evidence"]
+                .is_null(),
+            "{question}"
+        );
+    }
+
+    delete_regression_document(&worker.knowledge, forge_id).await;
+    import_fixture(
+        dir.path(),
+        &worker.knowledge,
+        "unrelated-filename.md",
+        &forge,
+    )
+    .await;
+    let payload = worker
+        .question(
+            session.id,
+            "How quickly did Forge recover from a leader failure?",
+            true,
+        )
+        .await;
+    assert_eq!(
+        wire_evidence(&payload)[0]["source"]["title"],
+        "unrelated-filename.md"
+    );
+    assert!(wire_evidence(&payload)[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(FORGE_REPORT));
+    save_regression_selection(&worker.knowledge, vec![1], false).await;
+    assert!(worker
+        .question(session.id, "What throughput did Forge achieve?", false)
+        .await["untrusted_knowledge_evidence"]
+        .is_null());
+}
+
+#[tokio::test]
+async fn ambiguous_aliases_and_punctuated_project_names_obey_scope_in_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let kb = Knowledge::new(dir.path().join("knowledge.sqlite3"));
+    save_regression_selection(&kb, vec![1], true).await;
+    import_fixture(dir.path(), &kb, "blue.md",
+        "---\nproject_name: 'Orbital: Path-Finder'\nproject_aliases: [Echo]\n---\n# Throughput\nOrbital throughput was 214 requests per second.\n").await;
+    import_fixture(dir.path(), &kb, "red.md",
+        "---\nproject_name: Echo Pipeline\nproject_aliases: [Echo]\n---\n# Throughput\nEcho Pipeline throughput was 375 requests per second.\n").await;
+    crate::knowledge::tests::set_regression_project_alias(&kb, "Orbital: Path-Finder", "Waypoint")
+        .await;
+    let session = capture();
+    let mut worker = Harness::start(kb, session).await;
+    assert!(worker
+        .question(session.id, "What throughput did Echo achieve?", false)
+        .await["untrusted_knowledge_evidence"]
+        .is_null());
+    for question in [
+        "What throughput did orbital path finder achieve?",
+        "What throughput did Waypoint achieve?",
+    ] {
+        let answer = worker.question(session.id, question, false).await;
+        assert!(wire_evidence(&answer)
+            .iter()
+            .any(|source| source["text"].as_str().unwrap().contains("214 requests")));
+        assert!(wire_evidence(&answer)
+            .iter()
+            .all(|source| source["source"]["title"] == "blue.md"));
+    }
+    let answer = worker
+        .question(
+            session.id,
+            "Compare throughput for Orbital Path-Finder and Echo Pipeline.",
+            false,
+        )
+        .await;
+    assert!(wire_evidence(&answer)
+        .iter()
+        .any(|source| source["text"].as_str().unwrap().contains("214 requests")));
+    assert!(wire_evidence(&answer)
+        .iter()
+        .any(|source| source["text"].as_str().unwrap().contains("375 requests")));
+    assert!(worker
+        .question(session.id, "What was its throughput?", false)
+        .await["untrusted_knowledge_evidence"]
+        .is_null());
 }
 
 #[tokio::test]

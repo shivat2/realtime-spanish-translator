@@ -15,6 +15,8 @@
 .technical-diagnostics dd{margin:0;white-space:nowrap}
 .technical-diagnostics .technical-identifiers{white-space:normal;overflow-wrap:anywhere;text-align:right}
 .header-actions { display: flex; align-items: center; gap: 8px; }
+.capture-status { display: flex; gap: .25rem .8rem; flex-wrap: wrap; margin-top: 5px; }
+.capture-status .capture-active { color: #ff9ba7; font-weight: 600; }
 .knowledge h2, .knowledge h3, .knowledge h4 { margin: 0 0 .6rem; }
 .knowledge h2 { font-size: 1.22rem; }
 .knowledge h3 { font-size: 1rem; }

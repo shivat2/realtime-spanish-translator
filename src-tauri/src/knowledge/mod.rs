@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 mod benchmark;
 pub mod commands;
 mod embeddings;
+mod entities;
 mod ingest;
 mod retrieve;
 mod schema;

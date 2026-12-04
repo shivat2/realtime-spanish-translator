@@ -1,6 +1,6 @@
 use super::{
     benchmark::{MeasurementHint, Metric},
-    content_hash, embeddings,
+    content_hash, embeddings, entities,
     ingest::looks_sensitive,
     require_active, store, Knowledge, Selection,
 };
@@ -93,6 +93,7 @@ pub(crate) struct RetrievalReport {
     pub source_count: usize,
     pub elapsed_ms: Option<f64>,
     pub failure_category: Option<&'static str>,
+    pub resolved_entities: Vec<String>,
 }
 
 impl Grounding {
@@ -168,7 +169,7 @@ fn terms(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn normalized_words(text: &str) -> String {
+pub(super) fn normalized_words(text: &str) -> String {
     let mut normalized = String::new();
     let mut previous = ' ';
     let mut chars = text.chars().peekable();
@@ -224,6 +225,7 @@ pub(crate) fn detailed_retrieval() -> bool {
 struct RetrievalQuery {
     asked: String,
     resolved: String,
+    previous: Option<String>,
 }
 
 impl RetrievalQuery {
@@ -231,6 +233,7 @@ impl RetrievalQuery {
         Self {
             asked: asked.into(),
             resolved: conversation_query(asked, previous),
+            previous: previous.filter(|_| contextual(asked)).map(str::to_owned),
         }
     }
 }
@@ -247,6 +250,22 @@ impl EvidenceFocus {
         let phrase = (terms.len() >= 2).then(|| terms.join(" "));
         if terms.iter().any(|term| term == "fast") {
             terms.extend(["throughput", "performance"].map(str::to_owned));
+        }
+        if terms.iter().any(|term| term == "leader")
+            && terms.iter().any(|term| {
+                matches!(
+                    term.as_str(),
+                    "recover" | "recovery" | "failure" | "failover"
+                )
+            })
+        {
+            terms.extend(["failover", "recovery"].map(str::to_owned));
+        }
+        if terms.iter().any(|term| term == "database") {
+            terms.extend(["storage", "backend", "wal", "snapshot"].map(str::to_owned));
+        }
+        if terms.iter().any(|term| term == "stale") {
+            terms.extend(["fencing", "generation", "results"].map(str::to_owned));
         }
         Self { terms, phrase }
     }
@@ -427,7 +446,7 @@ fn has_name(text: &str, name: &str) -> bool {
     !name.is_empty() && contains_phrase(&normalized_words(text), &name)
 }
 
-fn contains_phrase(haystack: &str, needle: &str) -> bool {
+pub(super) fn contains_phrase(haystack: &str, needle: &str) -> bool {
     haystack.match_indices(needle).any(|(start, word)| {
         (start == 0 || haystack.as_bytes()[start - 1] == b' ')
             && haystack
@@ -437,7 +456,7 @@ fn contains_phrase(haystack: &str, needle: &str) -> bool {
     })
 }
 
-fn project_alias(metadata: &str) -> Option<&str> {
+pub(super) fn project_alias(metadata: &str) -> Option<&str> {
     let alias = metadata
         .strip_prefix("project ")
         .or_else(|| metadata.strip_prefix("repository "))?;
@@ -470,6 +489,15 @@ fn unqualified_definition(query: &str) -> bool {
         .iter()
         .any(|head| query.starts_with(head))
         && !contains_phrase(query, "project")
+}
+
+fn specified_personal_project(query: &str) -> bool {
+    let words = query.split_whitespace().collect::<Vec<_>>();
+    words.windows(3).any(|words| {
+        matches!(words[0], "my" | "our" | "your")
+            && words[2] == "project"
+            && !matches!(words[1], "current" | "recent" | "latest" | "own")
+    })
 }
 
 fn named_document(
@@ -662,6 +690,7 @@ impl Knowledge {
         let RetrievalQuery {
             asked,
             resolved: query,
+            previous,
         } = query;
         let detailed = detailed_retrieval();
         ensure!(
@@ -682,16 +711,36 @@ impl Knowledge {
         let keyword_ids = ids.clone();
         let model_check = model.clone();
         let text = query.clone();
+        let asked_in_db = asked.clone();
+        let named_in_question = normalized_words(&asked);
+        let general_definition =
+            answer_personal == Some(false) && unqualified_definition(&named_in_question);
         let use_semantic = selected.semantic;
         let active = cancel.clone();
+        let trace = tracing::Span::current();
         let mut report = selection_report(&selected);
-        let (mut keyword, (mut facts, projects), can_embed, keyword_ms, counts, filtered) = self.db(move |db| {
+        let (mut keyword, (mut facts, projects), resolved, can_embed, keyword_ms, counts, filtered) = self.db(move |db| {
+            let _trace = trace.enter();
             require_active(&active)?;
+            let snapshot = db.transaction()?;
+            let db = &snapshot;
             let start = Instant::now();
             let counts = availability(db, &keyword_ids, &filters)?;
-            let (keyword, filtered) = keyword(db, &text, &keyword_ids, &filters)?;
+            let resolved = if general_definition {
+                entities::Resolution::default()
+            } else {
+                entities::resolve(db, &asked_in_db, previous.as_deref(), &keyword_ids, &filters, detailed)?
+            };
+            let scoped_docs = resolved.docs();
+            let (keyword, filtered) = if scoped_docs.is_empty() {
+                keyword(db, &text, &keyword_ids, &filters)?
+            } else {
+                let identity = resolved.aliases.iter().flat_map(|name| terms(name)).collect();
+                let focus = EvidenceFocus::new(&asked_in_db, &identity);
+                (scoped_keyword(db, &focus, &scoped_docs, &resolved, &active)?, 0)
+            };
             let facts = if filters.kind.is_none() && filters.document_id.is_none() {
-                relevant_facts(db, &text, &keyword_ids)?
+                relevant_facts(db, &text, &keyword_ids, &resolved)?
             } else { (Vec::new(), Vec::new()) };
             let can_embed = use_semantic && db.query_row("SELECT EXISTS(SELECT 1 FROM embeddings e
                 JOIN chunks c ON c.id=e.chunk_id JOIN documents d ON d.id=c.document_id
@@ -699,32 +748,45 @@ impl Knowledge {
                     WHERE cd.document_id=d.id AND cd.collection_id IN (SELECT value FROM json_each(?2)))
                     AND (?3 IS NULL OR d.kind=?3) AND (?4 IS NULL OR d.id=?4))",
                 params![model_check,keyword_ids,filters.kind,filters.document_id], |r| r.get::<_,bool>(0))?;
-            Ok((keyword, facts, can_embed, ms(start), counts, filtered))
+            Ok((keyword, facts, resolved, can_embed, ms(start), counts, filtered))
         }).await?;
+        report.resolved_entities = resolved
+            .entities
+            .iter()
+            .map(|entity| entity.name.clone())
+            .collect();
         (report.indexed_documents, report.indexed_chunks) = counts;
         report.filtered_results = filtered;
         report.keyword_candidates = keyword.len();
         let normalized = normalized_words(&query);
         let query_terms = terms(&query);
-        let named_in_question = normalized_words(&asked);
         let current_terms = terms(&asked);
         let current_projects = projects
             .iter()
             .filter(|name| has_name(&asked, name))
             .cloned()
             .collect::<Vec<_>>();
-        let general_definition =
-            answer_personal == Some(false) && unqualified_definition(&named_in_question);
+        let has_scope = !resolved.entities.is_empty();
+        let unknown_personal = !has_scope && specified_personal_project(&named_in_question);
+        let deny_fallback = answer_personal.is_some() && (resolved.ambiguous || unknown_personal);
         let current_docs = keyword
             .iter()
             .filter(|hit| {
-                !general_definition
+                !has_scope
+                    && !deny_fallback
+                    && !general_definition
                     && named_document(&named_in_question, &current_terms, hit, &current_projects)
             })
             .map(|hit| hit.document_id)
             .collect::<HashSet<_>>();
-        let inherited = current_docs.is_empty() && current_projects.is_empty() && asked != query;
-        let named_docs = if inherited {
+        let inherited = !has_scope
+            && !deny_fallback
+            && current_docs.is_empty()
+            && current_projects.is_empty()
+            && asked != query;
+        let named_docs = if has_scope {
+            resolved.docs()
+        } else if inherited {
             keyword
                 .iter()
                 .filter(|hit| {
@@ -740,8 +802,11 @@ impl Knowledge {
         } else {
             current_projects
         };
-        let mut entity_terms: HashSet<String> =
-            projects.iter().flat_map(|name| terms(name)).collect();
+        let mut entity_terms: HashSet<String> = projects
+            .iter()
+            .chain(&resolved.aliases)
+            .flat_map(|name| terms(name))
+            .collect();
         for hit in keyword
             .iter()
             .filter(|hit| named_docs.contains(&hit.document_id))
@@ -759,7 +824,13 @@ impl Knowledge {
         if detailed {
             tracing::info!(original_query = %asked, resolved_query = %query,
                 resolved_document_ids = ?named_docs, resolved_project_names = ?projects,
+                resolved_entities = ?report.resolved_entities, inherited_entity_scope = resolved.inherited,
+                matched_aliases = ?resolved.aliases, ambiguous_alias = resolved.ambiguous,
                 evidence_terms = ?focus.terms, "Technical retrieval query");
+            for hit in &keyword {
+                tracing::info!(document_id = hit.document_id, chunk_id = hit.id,
+                    keyword_score = ?hit.keyword_score, "Technical retrieval keyword candidate");
+            }
         }
         if !named_docs.is_empty() {
             let name_only = query_terms.len() == 1;
@@ -768,33 +839,51 @@ impl Knowledge {
                 (!named, if named && name_only { hit.ordinal } else { 0 })
             });
         }
-        let named = !named_docs.is_empty() || !general_definition && !projects.is_empty();
-        if answer_personal == Some(false) || answer_personal.is_some() && !named_docs.is_empty() {
+        let named = has_scope
+            || !named_docs.is_empty()
+            || !deny_fallback && !general_definition && !projects.is_empty();
+        if answer_personal.is_some()
+            && (deny_fallback || answer_personal == Some(false) || !named_docs.is_empty())
+        {
             let before = keyword.len() + facts.len();
             keyword.retain(|hit| {
                 let matches = named_docs.contains(&hit.document_id);
                 if detailed && !matches {
+                    let reason = if resolved.ambiguous {
+                        "ambiguous_named_reference"
+                    } else if unknown_personal {
+                        "unknown_personal_project"
+                    } else if named_docs.is_empty() {
+                        "no_personal_or_named_reference"
+                    } else {
+                        "outside_named_scope"
+                    };
                     tracing::info!(chunk_id = hit.id, document_id = hit.document_id, keyword_score = ?hit.keyword_score,
-                        reason = "outside_named_scope", "Technical retrieval candidate rejected");
+                        reason, "Technical retrieval candidate rejected");
                 }
                 matches
             });
             facts.retain(|item| {
-                !general_definition
-                    && has_name(if inherited { &query } else { &asked }, &item.source.title)
+                has_scope || {
+                    !general_definition
+                        && !deny_fallback
+                        && has_name(if inherited { &query } else { &asked }, &item.source.title)
+                }
             });
             report.relevance_rejected = before - keyword.len() - facts.len();
         }
         // A long document can fill the initial search pool with title matches.
         // Recover focus matches from the already-authorized document IDs only.
-        if !named_docs.is_empty()
+        if !has_scope
+            && !named_docs.is_empty()
             && !focus.terms.is_empty()
             && report.keyword_candidates == RANK_POOL
         {
             let docs = serde_json::to_string(&named_docs)?;
             let query = quoted_terms(&focus.terms);
+            let extra_ids = ids.clone();
             let extra = self
-                .db(move |db| focused_keyword(db, &query, &docs))
+                .db(move |db| focused_keyword(db, &query, &docs, Some(&extra_ids)))
                 .await?;
             let existing = keyword.iter().map(|hit| hit.id).collect::<HashSet<_>>();
             let before = keyword.len();
@@ -803,6 +892,8 @@ impl Knowledge {
         }
         let routing_reason = match answer_personal {
             _ if named => "named_reference_match",
+            Some(_) if resolved.ambiguous => "ambiguous_named_reference",
+            Some(_) if unknown_personal => "unknown_personal_project",
             Some(true) => "personal_question_context",
             Some(false) => "no_personal_or_named_reference",
             None => "local_search_preview",
@@ -811,7 +902,7 @@ impl Knowledge {
         if answer_personal.is_some()
             && keyword.is_empty()
             && facts.is_empty()
-            && (!can_embed || answer_personal == Some(false))
+            && (!can_embed || deny_fallback || answer_personal == Some(false))
         {
             report.outcome = if report.indexed_documents == 0 {
                 "no_indexed_documents"
@@ -826,7 +917,7 @@ impl Knowledge {
                 report.reason = "selected_collections_have_no_indexed_documents";
             } else if query_terms.is_empty() {
                 report.reason = "no_search_terms";
-            } else if report.relevance_rejected == 0 {
+            } else if report.relevance_rejected == 0 && !deny_fallback {
                 report.reason = "no_hits_in_selected_scope";
             }
             return Ok(Grounding {
@@ -840,7 +931,10 @@ impl Knowledge {
         require_active(cancel)?;
         let semantic_started = Instant::now();
         let mut mode = "keyword";
-        let semantic = if can_embed && (answer_personal != Some(false) || !named_docs.is_empty()) {
+        let semantic = if can_embed
+            && !deny_fallback
+            && (answer_personal != Some(false) || !named_docs.is_empty())
+        {
             let vector = tokio::time::timeout(
                 Duration::from_millis(650),
                 embed_query(&model, &query, cancel),
@@ -856,7 +950,7 @@ impl Knowledge {
                     mode = "hybrid";
                     report.semantic_candidates = result.len();
                     report.filtered_results += rejected;
-                    if answer_personal.is_some() && !named_docs.is_empty() {
+                    if (has_scope || answer_personal.is_some()) && !named_docs.is_empty() {
                         let count = result.len();
                         result.retain(|hit| named_docs.contains(&hit.document_id));
                         report.relevance_rejected += count - result.len();
@@ -886,17 +980,23 @@ impl Knowledge {
         require_active(cancel)?;
         let rank_started = Instant::now();
         let mut ranked = fuse(keyword, semantic);
+        let metric = Metric::requested(&asked);
         if !named_docs.is_empty() && !focus.terms.is_empty() {
             ranked.sort_by_cached_key(|hit| {
                 let score = focus.score(hit);
-                std::cmp::Reverse((named_docs.contains(&hit.document_id), score))
+                let measurement = metric.map_or(0, |metric| metric.strength(&hit.body));
+                std::cmp::Reverse((named_docs.contains(&hit.document_id), measurement, score))
             });
+        }
+        if resolved.entities.len() > 1 {
+            prioritize_scopes(&mut ranked, &resolved);
         }
         if detailed {
             for (position, hit) in ranked.iter().enumerate() {
                 tracing::info!(rank = position + 1, chunk_id = hit.id, document_id = hit.document_id,
                     keyword_score = ?hit.keyword_score, semantic_score = ?hit.semantic_score,
                     fusion_score = hit.fusion_score, focus_score = focus.score(hit),
+                    measurement_strength = metric.map(|metric| metric.strength(&hit.body)),
                     matched_terms = ?focus.matched_terms(hit), "Technical retrieval ranked chunk");
             }
         }
@@ -912,7 +1012,7 @@ impl Knowledge {
                 for_provider: selected.share_context,
                 named_docs: &named_docs,
                 detailed,
-                metric: Metric::requested(&asked),
+                metric,
             },
         );
         report.budget_rejected = budget_rejected;
@@ -1036,17 +1136,93 @@ fn keyword(
     Ok((rows, outside))
 }
 
-fn focused_keyword(db: &Connection, query: &str, docs: &str) -> Result<Vec<RankedChunk>> {
+fn focused_keyword(
+    db: &Connection,
+    query: &str,
+    docs: &str,
+    collections: Option<&str>,
+) -> Result<Vec<RankedChunk>> {
     let mut stmt = db.prepare("SELECT c.id,d.id,d.title,d.kind,c.heading,s.locator,c.body,c.content_hash,d.repo_root IS NOT NULL,c.ordinal,
         bm25(chunks_fts,1.0,2.0,4.0) AS score,d.content_hash
         FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.rowid JOIN documents d ON d.id=c.document_id
         JOIN source_references s ON s.chunk_id=c.id
         WHERE chunks_fts MATCH ?1 AND c.document_id IN (SELECT value FROM json_each(?2))
-        ORDER BY score,c.id LIMIT ?3")?;
+        AND d.index_status='indexed' AND (?3 IS NULL OR EXISTS(SELECT 1 FROM collection_documents cd
+            WHERE cd.document_id=d.id AND cd.collection_id IN (SELECT value FROM json_each(?3))))
+        ORDER BY score,c.id LIMIT ?4")?;
     let hits = stmt
-        .query_map(params![query, docs, RANK_POOL], read_chunk)?
+        .query_map(params![query, docs, collections, RANK_POOL], read_chunk)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(hits)
+}
+
+fn scoped_keyword(
+    db: &Connection,
+    focus: &EvidenceFocus,
+    docs: &HashSet<i64>,
+    resolved: &entities::Resolution,
+    cancel: &CancellationToken,
+) -> Result<Vec<RankedChunk>> {
+    let query = quoted_terms(&focus.terms);
+    let groups: Vec<_> = if resolved.entities.len() > 1 {
+        resolved
+            .entities
+            .iter()
+            .map(|entity| &entity.docs)
+            .collect()
+    } else {
+        vec![docs]
+    };
+    let mut keyword = Vec::new();
+    let mut seen = HashSet::new();
+    let mut overview = db.prepare_cached("SELECT c.id,d.id,d.title,d.kind,c.heading,s.locator,c.body,c.content_hash,d.repo_root IS NOT NULL,c.ordinal,NULL,d.content_hash
+        FROM chunks c JOIN documents d ON d.id=c.document_id JOIN source_references s ON s.chunk_id=c.id
+        WHERE c.document_id IN (SELECT value FROM json_each(?1)) AND substr(c.body,1,4) <> ('---'||char(10))
+        ORDER BY c.ordinal,c.id LIMIT ?2")?;
+    for group in groups {
+        require_active(cancel)?;
+        let ids = serde_json::to_string(group)?;
+        let hits = if query.is_empty() {
+            Vec::new()
+        } else {
+            focused_keyword(db, &query, &ids, None)?
+        };
+        keyword.extend(hits.into_iter().filter(|hit| seen.insert(hit.id)));
+        // Keep a small overview available when the requested fact has no lexical hits.
+        let entries = overview.query_map(
+            params![ids, if query.is_empty() { RANK_POOL } else { 4 }],
+            read_chunk,
+        )?;
+        for hit in entries {
+            let hit = hit?;
+            if seen.insert(hit.id) {
+                keyword.push(hit);
+            }
+        }
+    }
+    Ok(keyword)
+}
+
+fn prioritize_scopes(ranked: &mut [RankedChunk], resolution: &entities::Resolution) {
+    let mut coverage = HashSet::new();
+    let mut promote = Vec::new();
+    for entity in &resolution.entities {
+        if entity.docs.is_disjoint(&coverage) {
+            if let Some(index) = ranked
+                .iter()
+                .position(|hit| entity.docs.contains(&hit.document_id))
+            {
+                coverage.insert(ranked[index].document_id);
+                promote.push(index);
+            }
+        }
+    }
+    let mut position = 0;
+    ranked.sort_by_cached_key(|_| {
+        let priority = promote.iter().position(|candidate| *candidate == position);
+        position += 1;
+        priority.unwrap_or(usize::MAX)
+    });
 }
 
 fn semantic(
@@ -1124,7 +1300,12 @@ fn fuse(keyword: Vec<RankedChunk>, semantic: Vec<RankedChunk>) -> Vec<RankedChun
         .collect()
 }
 
-fn relevant_facts(db: &Connection, query: &str, ids: &str) -> Result<(Vec<Evidence>, Vec<String>)> {
+fn relevant_facts(
+    db: &Connection,
+    query: &str,
+    ids: &str,
+    resolved: &entities::Resolution,
+) -> Result<(Vec<Evidence>, Vec<String>)> {
     let mut stmt = db.prepare(
         "SELECT id,name,description FROM projects
         WHERE collection_id IN (SELECT value FROM json_each(?1)) ORDER BY id LIMIT 100",
@@ -1138,17 +1319,19 @@ fn relevant_facts(db: &Connection, query: &str, ids: &str) -> Result<(Vec<Eviden
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let selected_projects = resolved.projects();
+    let has_scope = !resolved.entities.is_empty();
     let names = projects
         .iter()
-        .filter(|(_, name, _)| has_name(query, name))
+        .filter(|(id, _, _)| selected_projects.contains(id))
         .map(|(_, name, _)| normalized_words(name))
         .collect::<Vec<_>>();
-    let sole_project = projects.len() == 1 && eligible_question(query, None);
+    let sole_project = !has_scope && projects.len() == 1 && eligible_question(query, None);
     let tokens = terms(query);
     let mut related = Vec::new();
     for (id, name, description) in projects {
-        let named = has_name(query, &name);
-        if !names.is_empty() && !named {
+        let named = selected_projects.contains(&id);
+        if has_scope && !named {
             continue;
         }
         if (named || sole_project) && !description.trim().is_empty() {
@@ -1291,7 +1474,7 @@ fn context(
             let restricted = for_provider && (hit.repository || hit.kind == "code");
             let (text, excerpt_policy, omitted) = if restricted {
                 let measurement = metric.filter(|_| hit.kind != "code" && named_docs.contains(&hit.document_id))
-                    .and_then(|metric| metric.sentence(&hit.body));
+                    .and_then(|metric| metric.excerpt(&hit.body));
                 if let Some(sentence) = measurement {
                     // Export only the requested sentence. Keep the existing absolute cap and
                     // preserve an omission even when it is the entire substantive section.
@@ -1354,7 +1537,7 @@ fn context(
         let remaining = budget.saturating_sub(used);
         let mut budget_policy = "unchanged";
         if remaining < cost && item.state.is_none() {
-            if let Some(sentence) = metric.and_then(|metric| metric.sentence(&item.text)) {
+            if let Some(sentence) = metric.and_then(|metric| metric.excerpt(&item.text)) {
                 item.text = sentence.to_owned();
                 cost = estimate(&item);
                 budget_policy = "complete_measurement_sentence";

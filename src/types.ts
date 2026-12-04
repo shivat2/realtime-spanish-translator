@@ -140,6 +140,8 @@ export type UserSettings = {
   endpointingMs: number;
   utteranceEndMs: number;
   alwaysOnTop: boolean;
+  showInTaskbar: boolean;
+  minimizeToTray: boolean;
   technical: TechnicalSettings;
 };
 export type PersonalContext = { name: string; cityOrRegion: string; fieldOfStudy: string; jobOrCareerGoal: string; dietaryPreferences: string; hobbies: string; familyOrPets: string; exerciseHabits: string; travelExperiences: string; futureGoals: string; spanishLevel: string; otherFacts: string; freeForm: string };
@@ -148,5 +150,6 @@ export const emptyPersonalContext: PersonalContext = { name: "", cityOrRegion: "
 export const defaultSettings: UserSettings = {
   personalContext: emptyPersonalContext, knownFacts: "", mode: "interview", tone: "neutral", replyLength: "balanced", spanishVariant: "neutral_latam",
   endpointingMs: 500, utteranceEndMs: 1000, alwaysOnTop: true,
+  showInTaskbar: true, minimizeToTray: true,
   technical: { questionSource: "system", endpointingMs: 300, fallbackMs: 650, continuationMs: 4000, pendingRetentionMs: 15000, answerDepth: "balanced" },
 };

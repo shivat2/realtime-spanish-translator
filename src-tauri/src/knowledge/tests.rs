@@ -74,6 +74,49 @@ pub(crate) async fn set_regression_top_k(knowledge: &Knowledge, top_k: usize) {
     set_regression_context_limits(knowledge, top_k, Selection::default().budget).await;
 }
 
+pub(crate) async fn evaluation_keyword_selection(knowledge: &Knowledge) {
+    let selected = knowledge
+        .db(|db| Ok(store::selection(db)?.unwrap()))
+        .await
+        .unwrap();
+    super::commands::write_selection(
+        knowledge,
+        Selection {
+            semantic: false,
+            ..selected
+        },
+    )
+    .await
+    .unwrap();
+}
+
+pub(crate) async fn evaluation_sections(knowledge: &Knowledge, chunk_ids: Vec<i64>) -> Vec<String> {
+    knowledge
+        .db(move |db| {
+            let mut headings = db.prepare("SELECT heading FROM chunks WHERE id=?1")?;
+            chunk_ids
+                .iter()
+                .map(|id| Ok(headings.query_row([id], |row| row.get(0))?))
+                .collect()
+        })
+        .await
+        .unwrap()
+}
+
+pub(crate) async fn set_regression_project_alias(knowledge: &Knowledge, name: &str, alias: &str) {
+    let project = store::Project {
+        id: None,
+        collection_id: 1,
+        name: name.into(),
+        description: String::new(),
+        aliases: vec![alias.into()],
+    };
+    knowledge
+        .db(move |db| store::save_project(db, &project))
+        .await
+        .unwrap();
+}
+
 pub(crate) async fn set_regression_context_limits(
     knowledge: &Knowledge,
     top_k: usize,
@@ -432,6 +475,7 @@ async fn saved_selection_and_unrelated_questions_respect_sharing_and_relevance()
                 collection_id: 1,
                 name: "Flux Store".into(),
                 description: String::new(),
+                aliases: Vec::new(),
             };
             store::save_project(db, &project)?;
             indexed(
@@ -645,6 +689,7 @@ async fn context_deduplicates_chunks_and_marks_conflicting_project_facts_as_unve
                     collection_id: 1,
                     name: "Flux".into(),
                     description: "A cache project.".into(),
+                    aliases: Vec::new(),
                 },
             )?;
             for value in [
@@ -789,6 +834,7 @@ async fn retrieval_fixture_reports_keyword_and_hybrid_recall_and_mrr() {
                 .await
                 .unwrap();
             let result = serde_json::to_value(response).unwrap();
+            assert_eq!(result["mode"], if semantic { "hybrid" } else { "keyword" });
             if let Some(rank) = titles(&result).iter().position(|title| *title == expected) {
                 recall += 1;
                 reciprocal_rank += 1.0 / (rank as f64 + 1.0);
@@ -844,8 +890,13 @@ async fn retrieval_benchmark() {
                 )
                 .await
                 .unwrap();
+            let duration = started.elapsed();
             assert!(!result.evidence.is_empty());
-            elapsed.push(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(
+                serde_json::to_value(result).unwrap()["mode"],
+                if semantic { "hybrid" } else { "keyword" }
+            );
+            elapsed.push(duration.as_secs_f64() * 1000.0);
         }
         elapsed.sort_by(f64::total_cmp);
         println!(

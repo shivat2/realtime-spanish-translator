@@ -44,6 +44,8 @@ pub(crate) struct Project {
     pub collection_id: i64,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,8 +143,9 @@ pub(super) fn library(db: &Connection) -> Result<Library> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut stmt =
-        db.prepare("SELECT id,collection_id,name,description FROM projects ORDER BY name,id")?;
+    let mut stmt = db.prepare(
+        "SELECT id,collection_id,name,description,aliases FROM projects ORDER BY name,id",
+    )?;
     let projects = stmt
         .query_map([], |r| {
             Ok(Project {
@@ -150,6 +153,7 @@ pub(super) fn library(db: &Connection) -> Result<Library> {
                 collection_id: r.get(1)?,
                 name: r.get(2)?,
                 description: r.get(3)?,
+                aliases: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -304,14 +308,21 @@ pub(super) fn index(
     );
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_active(cancel)?;
+    let metadata = super::entities::Metadata::from_chunks(
+        &source.kind,
+        chunks.iter().map(|chunk| &chunk.body),
+    );
+    if super::detailed_retrieval() {
+        tracing::info!(metadata = ?metadata, "Technical knowledge parsed document identity");
+    }
     let id: i64 = tx.query_row("INSERT INTO documents(source_key,title,kind,path,repo_root,
-        content_hash,modified_ms,index_status,index_version,search_title) VALUES (?1,?2,?3,?4,?5,?6,?7,'indexed',?8,?9)
+        content_hash,modified_ms,index_status,index_version,search_title,entity_metadata) VALUES (?1,?2,?3,?4,?5,?6,?7,'indexed',?8,?9,?10)
         ON CONFLICT(source_key) DO UPDATE SET title=excluded.title,kind=excluded.kind,
             repo_root=coalesce(documents.repo_root, excluded.repo_root), content_hash=excluded.content_hash,
             modified_ms=excluded.modified_ms,index_status=excluded.index_status,index_version=excluded.index_version,
-            search_title=excluded.search_title
+            search_title=excluded.search_title,entity_metadata=excluded.entity_metadata
         RETURNING id", params![source.key,source.title,source.kind,source.path,
-            source.root,source.hash,source.modified_ms,INDEX_VERSION,super::retrieve::search_title(&source.title)], |r| r.get(0))?;
+            source.root,source.hash,source.modified_ms,INDEX_VERSION,super::retrieve::search_title(&source.title),serde_json::to_string(&metadata)?], |r| r.get(0))?;
     attach(&tx, id, collection)?;
     tx.execute("DELETE FROM chunks WHERE document_id=?1", [id])?;
     {
@@ -368,18 +379,32 @@ pub(super) fn save_project(db: &Connection, project: &Project) -> Result<()> {
         "Enter a project name and a description under 2,000 bytes."
     );
     require_collection(db, project.collection_id)?;
+    let aliases: Vec<_> = project
+        .aliases
+        .iter()
+        .map(|alias| alias.trim())
+        .filter(|alias| !alias.is_empty())
+        .collect();
+    ensure!(
+        aliases.len() <= 32
+            && aliases
+                .iter()
+                .all(|alias| alias.len() <= 180 && !looks_sensitive(alias)),
+        "Enter up to 32 project aliases, each under 180 bytes."
+    );
+    let aliases = serde_json::to_string(&aliases)?;
     if let Some(id) = project.id {
         ensure!(
             db.execute(
-                "UPDATE projects SET collection_id=?1,name=?2,description=?3 WHERE id=?4",
-                params![project.collection_id, name, project.description, id]
+                "UPDATE projects SET collection_id=?1,name=?2,description=?3,aliases=?4 WHERE id=?5",
+                params![project.collection_id, name, project.description, aliases, id]
             )? == 1,
             "Project no longer exists."
         );
     } else {
         db.execute(
-            "INSERT INTO projects(collection_id,name,description) VALUES (?1,?2,?3)",
-            params![project.collection_id, name, project.description],
+            "INSERT INTO projects(collection_id,name,description,aliases) VALUES (?1,?2,?3,?4)",
+            params![project.collection_id, name, project.description, aliases],
         )?;
     }
     Ok(())

@@ -81,6 +81,10 @@ const MIGRATIONS: &[&str] = &[
         DELETE FROM chunks_fts WHERE rowid=old.id;
     END;
     "#,
+    r#"
+    ALTER TABLE documents ADD COLUMN entity_metadata TEXT NOT NULL DEFAULT '{}';
+    ALTER TABLE projects ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';
+    "#,
 ];
 
 pub(super) fn migrate(db: &mut Connection) -> Result<()> {
@@ -114,9 +118,28 @@ pub(super) fn migrate(db: &mut Connection) -> Result<()> {
             tx.execute_batch("INSERT INTO chunks_fts(rowid,body,heading,title)
                 SELECT c.id,c.body,c.heading,d.search_title FROM chunks c JOIN documents d ON d.id=c.document_id;")?;
         }
+        if index == 3 {
+            backfill_entities(&tx)?;
+        }
         tx.pragma_update(None, "user_version", index + 1)?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+fn backfill_entities(db: &Connection) -> Result<()> {
+    let mut documents = db.prepare("SELECT id FROM documents WHERE kind='markdown'")?;
+    let mut chunks =
+        db.prepare("SELECT body FROM chunks WHERE document_id=?1 ORDER BY ordinal LIMIT 8")?;
+    let mut save = db.prepare("UPDATE documents SET entity_metadata=?1 WHERE id=?2")?;
+    for id in documents.query_map([], |row| row.get::<_, i64>(0))? {
+        let id = id?;
+        let bodies = chunks
+            .query_map([id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let metadata = super::entities::Metadata::from_chunks("markdown", bodies);
+        save.execute(rusqlite::params![serde_json::to_string(&metadata)?, id])?;
+    }
     Ok(())
 }
 
@@ -169,5 +192,45 @@ mod tests {
         migrate(&mut db).unwrap();
         assert_eq!(hits(&db), 1);
         assert!(super::super::store::selection(&db).unwrap().is_none());
+    }
+
+    #[test]
+    fn v3_upgrade_extracts_identity_from_existing_chunks_without_reindexing() {
+        let mut db = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..3] {
+            db.execute_batch(sql).unwrap();
+        }
+        db.execute_batch("PRAGMA user_version=3;
+            INSERT INTO documents VALUES (4,'fixture','arbitrary.md','markdown',NULL,NULL,'old-hash',NULL,'indexed',1,'arbitrary');
+            INSERT INTO chunks VALUES (41,4,0,'','---
+document_id: scheduler-14
+project_name: Atlas Scheduler
+project_aliases: [Waypoint]
+---','old-frontmatter-hash');
+            INSERT INTO chunks VALUES (42,4,1,'Performance','Atlas throughput was 442 jobs per second.','old-evidence-hash');
+            INSERT INTO collection_documents VALUES (1,4);
+            INSERT INTO source_references VALUES (42,'Lines 10–12');").unwrap();
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+        let resolution = super::super::entities::resolve(
+            &db,
+            "What throughput did Waypoint achieve?",
+            None,
+            "[1]",
+            &Default::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolution.entities[0].name, "Atlas Scheduler");
+        assert_eq!(resolution.docs(), [4].into());
+        let stored: (i64, String) = db
+            .query_row(
+                "SELECT c.id,c.content_hash FROM chunks_fts
+            JOIN chunks c ON c.id=chunks_fts.rowid WHERE chunks_fts MATCH '442'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (42, "old-evidence-hash".into()));
     }
 }

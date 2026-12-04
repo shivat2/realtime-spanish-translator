@@ -1,6 +1,6 @@
 use crate::{
     app_state::{
-        ActiveLogicalQuestion, ActiveRemoteRequest, AppState, ConfigurationStatus,
+        ActiveLogicalQuestion, ActiveRemoteRequest, AppState, CaptureSession, ConfigurationStatus,
         ConversationTurn, RequestScope,
     },
     audio::{
@@ -15,9 +15,13 @@ use crate::{
         self,
         models::{PersonalContext, UserSettings},
     },
+    window_management::{self, SourceActivity},
 };
 use anyhow::{Context, Result};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -414,16 +418,24 @@ pub async fn start_listening(
             request.settings.utterance_end_ms
         },
     };
-    let mut session = state.cancellation.lock().await;
-    if let Some(cancel) = session.take() {
-        cancel.cancel();
+    let mut session = state.capture.lock().await;
+    if state.quitting.load(Ordering::Acquire) {
+        return Err("The application is closing.".into());
+    }
+    if let Some(previous) = session.take() {
+        previous.cancel.cancel();
     }
     let display_generation = advance_display_generation(&state, "new listening session").await;
     *state.settings.lock().await = request.settings.clone();
     *state.status.lock().await = ListeningStatus::Connecting;
     let cancel = CancellationToken::new();
-    *session = Some(cancel.clone());
     let capture_id = request.capture_id.unwrap_or_else(uuid::Uuid::new_v4);
+    *session = Some(CaptureSession {
+        id: capture_id,
+        cancel: cancel.clone(),
+        diagnostic: false,
+    });
+    window_management::capture_starting(&app, capture_id, request.microphone_device_id.is_some());
     if technical_mode {
         if let Some(knowledge) = app.try_state::<crate::knowledge::Knowledge>() {
             let knowledge = knowledge.inner().clone();
@@ -475,8 +487,13 @@ pub async fn start_listening(
             mode: request.mode,
         };
         let source_cancel = cancel.child_token();
-        let frames = stream.start_capture(app.clone(), device_id, source_cancel.clone());
-        tokio::spawn(deepgram::client::stream(
+        let frames = stream.start_capture(
+            app.clone(),
+            device_id,
+            source_cancel.clone(),
+            state.capture_tasks.token(),
+        );
+        state.capture_tasks.spawn(deepgram::client::stream(
             app.clone(),
             stream,
             frames,
@@ -495,10 +512,15 @@ pub async fn stop_listening(
     state: State<'_, Arc<AppState>>,
     technical: State<'_, crate::technical::Handle>,
 ) -> Result<(), String> {
-    let mut session = state.cancellation.lock().await;
+    let mut session = state.capture.lock().await;
     technical.set_capture(None);
-    if let Some(cancel) = session.take() {
-        cancel.cancel();
+    if let Some(active) = session.take() {
+        window_management::capture_stopping(&app, active.id);
+        active.cancel.cancel();
+        let _ = app.emit(
+            "capture-stopped",
+            serde_json::json!({"captureId": active.id}),
+        );
     }
     *state.status.lock().await = ListeningStatus::Idle;
     let display_generation = current_display_generation(&state).await;
@@ -517,7 +539,10 @@ pub async fn debug_capture_wav(
     if device_id.trim().is_empty() {
         return Err("Select a Windows output device for the WAV test.".into());
     }
-    let session = state.cancellation.lock().await;
+    let mut session = state.capture.lock().await;
+    if state.quitting.load(Ordering::Acquire) {
+        return Err("The application is closing.".into());
+    }
     if session.is_some() {
         return Err("Stop listening before running the WAV test.".into());
     }
@@ -527,34 +552,63 @@ pub async fn debug_capture_wav(
         .map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let path = directory.join("loopback-diagnostic.wav");
+    let id = uuid::Uuid::new_v4();
+    let cancel = CancellationToken::new();
+    *session = Some(CaptureSession {
+        id,
+        cancel: cancel.clone(),
+        diagnostic: true,
+    });
+    window_management::capture_starting(&app, id, false);
+    let capture_app = app.clone();
+    let task = state.capture_tasks.token();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("wasapi-loopback-diagnostic".into())
         .spawn(move || {
+            let _task = task;
             tracing::info!("WASAPI diagnostic capture thread started");
             let result = (|| -> Result<_> {
                 let mut pcm = Vec::new();
                 loopback::run_capture(
                     AudioSource::System,
                     &device_id,
-                    CancellationToken::new(),
+                    cancel.clone(),
                     Some(Duration::from_secs(5)),
                     800,
-                    |_| {},
+                    |_| {
+                        window_management::audio_source_changed(
+                            &capture_app,
+                            id,
+                            AudioSource::System,
+                            SourceActivity::Active,
+                        )
+                    },
                     |frame, _, _| pcm.extend(frame),
                 )?;
+                anyhow::ensure!(!cancel.is_cancelled(), "WAV diagnostic stopped.");
                 std::fs::write(&path, loopback::wav_bytes(&pcm))
                     .context("Could not write loopback diagnostic WAV")?;
                 Ok(path.display().to_string())
             })()
             .map_err(|error| crate::audio::devices::describe_error(&error));
+            window_management::capture_ended(&capture_app, id);
             let _ = result_tx.send(result);
-        })
-        .map_err(|error| format!("Could not start WASAPI diagnostic thread: {error}"))?;
-    let output = result_rx
-        .await
-        .map_err(|_| "WASAPI diagnostic thread exited before returning a result".to_string())??;
-    Ok(output)
+        });
+    drop(session);
+    let output = match worker {
+        Ok(_) => result_rx
+            .await
+            .map_err(|_| "WASAPI diagnostic thread exited before returning a result".to_string())
+            .and_then(|result| result),
+        Err(error) => Err(format!("Could not start WASAPI diagnostic thread: {error}")),
+    };
+    let mut session = state.capture.lock().await;
+    if session.as_ref().is_some_and(|active| active.id == id) {
+        *session = None;
+    }
+    window_management::capture_ended(&app, id);
+    output
 }
 
 #[tauri::command]
@@ -1141,7 +1195,7 @@ fn invalidate_display(requests: &mut crate::app_state::RemoteRequestState) -> u6
     requests.next_revision = requests.next_revision.wrapping_add(1);
     requests.display_generation
 }
-async fn advance_display_generation(state: &Arc<AppState>, reason: &str) -> u64 {
+pub(crate) async fn advance_display_generation(state: &Arc<AppState>, reason: &str) -> u64 {
     let (old_generation, new_generation, active_request_invalidated) = {
         let mut requests = state.remote_requests.lock().await;
         let old_generation = requests.display_generation;
@@ -1192,11 +1246,11 @@ pub async fn clear_conversation(
     state: State<'_, Arc<AppState>>,
 ) -> Result<ClearConversationResult, String> {
     tracing::info!("Clear requested");
-    let session = state.cancellation.lock().await;
+    let session = state.capture.lock().await;
     let display_generation = advance_display_generation(&state, "Clear requested").await;
     state.remote_conversation.lock().await.clear();
     state.confirmed_user_turns.lock().await.clear();
-    let status = if session.is_some() {
+    let status = if session.as_ref().is_some_and(|active| !active.diagnostic) {
         ListeningStatus::Listening
     } else {
         ListeningStatus::Idle
@@ -1249,9 +1303,7 @@ pub async fn save_settings(
     )
     .await
     .map_err(|error| error.to_string())?;
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_always_on_top(settings.always_on_top);
-    }
+    window_management::apply_preferences(&app, &settings).map_err(|error| error.to_string())?;
     *state.settings.lock().await = settings;
     Ok(())
 }
@@ -1278,7 +1330,7 @@ pub async fn reset_personal_context(
     *state.settings.lock().await = settings.clone();
     Ok(settings)
 }
-fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+pub(crate) fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(app
         .path()
         .app_config_dir()

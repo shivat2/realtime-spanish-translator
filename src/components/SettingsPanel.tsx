@@ -12,6 +12,11 @@ export function SettingsPanel({ settings, onChange, onSave, onClose, onResetPers
   const used = Object.values(settings.personalContext).join("").length;
   const updateContext = (key: keyof PersonalContext, value: string) => { const existing = settings.personalContext[key]; const nextLength = used - existing.length + value.length; if (nextLength <= CONTEXT_LIMIT) update("personalContext", { ...settings.personalContext, [key]: value }); };
   return <aside className="settings"><div className="panel-heading"><div className="section-title">Settings</div><button onClick={onClose}>×</button></div>
+    <h2 className="section-title">Window</h2>
+    <label className="toggle"><input type="checkbox" checked={settings.showInTaskbar} onChange={e => update("showInTaskbar", e.target.checked)} /> Show in taskbar</label>
+    <label className="toggle"><input type="checkbox" checked={settings.minimizeToTray} onChange={e => update("minimizeToTray", e.target.checked)} /> Minimize to tray</label>
+    <label className="toggle"><input type="checkbox" checked={settings.alwaysOnTop} onChange={e => update("alwaysOnTop", e.target.checked)} /> Always on top</label>
+    <p className="context-note">With the taskbar button off, minimizing always uses the tray. Minimizing keeps capture running. Close or Quit stops capture.</p>
     {children}
     <h2 className="section-title">Technical audio timing</h2>
     <label>Technical speech endpoint (ms)<input type="number" min="100" max="3000" value={settings.technical.endpointingMs}
@@ -41,5 +46,5 @@ export function SettingsPanel({ settings, onChange, onSave, onClose, onResetPers
     <button className="danger" onClick={onResetPersonalContext}>Reset personal context</button>
     <label>Tone<select value={settings.tone} onChange={e => update("tone", e.target.value as UserSettings["tone"])}><option value="casual">Casual</option><option value="neutral">Neutral</option><option value="professional">Professional</option></select></label>
     <label>Spanish variant<select value={settings.spanishVariant} onChange={e => update("spanishVariant", e.target.value as UserSettings["spanishVariant"])}><option value="neutral_latam">Neutral Latin American</option><option value="mexican">Mexican</option><option value="spain">Spain</option></select></label>
-    <label>Endpointing (ms)<input type="number" min="100" max="3000" value={settings.endpointingMs} onChange={e => update("endpointingMs", Number(e.target.value))} /></label><label>Utterance end (ms)<input type="number" min="500" max="5000" value={settings.utteranceEndMs} onChange={e => update("utteranceEndMs", Number(e.target.value))} /></label><label className="toggle"><input type="checkbox" checked={settings.alwaysOnTop} onChange={e => update("alwaysOnTop", e.target.checked)} /> Always on top</label><button className="primary" onClick={onSave}>Save settings</button></aside>;
+    <label>Endpointing (ms)<input type="number" min="100" max="3000" value={settings.endpointingMs} onChange={e => update("endpointingMs", Number(e.target.value))} /></label><label>Utterance end (ms)<input type="number" min="500" max="5000" value={settings.utteranceEndMs} onChange={e => update("utteranceEndMs", Number(e.target.value))} /></label><button className="primary" onClick={onSave}>Save settings</button></aside>;
 }

@@ -1,9 +1,10 @@
 use super::{devices, loopback, AudioSource, ListeningMode};
+use crate::window_management::{self, SourceActivity};
 use serde::Serialize;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
 use uuid::Uuid;
 
 const FRAME_QUEUE_CAPACITY: usize = 32;
@@ -62,6 +63,7 @@ impl AudioStream {
         app: AppHandle,
         device_id: String,
         cancel: CancellationToken,
+        task: TaskTrackerToken,
     ) -> mpsc::Receiver<AudioFrame> {
         let (frames, receiver) = mpsc::channel(FRAME_QUEUE_CAPACITY);
         let stream = self.clone();
@@ -69,6 +71,7 @@ impl AudioStream {
         let spawn = std::thread::Builder::new()
             .name(format!("wasapi-{:?}", self.source))
             .spawn(move || {
+                let _task = task;
                 let mut last_level = Instant::now();
                 let mut dropped = 0_u64;
                 let result = loopback::run_capture(
@@ -117,6 +120,8 @@ impl AudioStream {
                     tracing::warn!(source = ?stream.source, %message, "WASAPI capture failed");
                     if !cancel.is_cancelled() {
                         stream.emit_capture(&capture_app, CaptureState::Error { message: &message });
+                    } else {
+                        stream.emit_capture(&capture_app, CaptureState::Stopped);
                     }
                 } else {
                     stream.emit_capture(&capture_app, CaptureState::Stopped);
@@ -134,6 +139,12 @@ impl AudioStream {
     }
 
     fn emit_capture(&self, app: &AppHandle, state: CaptureState<'_>) {
+        let activity = if matches!(state, CaptureState::Capturing { .. }) {
+            SourceActivity::Active
+        } else {
+            SourceActivity::Off
+        };
+        window_management::audio_source_changed(app, self.capture_id, self.source, activity);
         let _ = app.emit(
             "capture-state",
             CaptureEvent {

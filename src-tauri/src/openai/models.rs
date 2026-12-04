@@ -29,8 +29,12 @@ pub struct UserSettings {
     pub endpointing_ms: u32,
     #[serde(default = "default_utterance_end_ms")]
     pub utterance_end_ms: u32,
-    #[serde(default = "default_always_on_top")]
+    #[serde(default = "default_enabled")]
     pub always_on_top: bool,
+    #[serde(default = "default_enabled")]
+    pub show_in_taskbar: bool,
+    #[serde(default = "default_enabled")]
+    pub minimize_to_tray: bool,
     #[serde(default)]
     pub technical: TechnicalSettings,
 }
@@ -149,6 +153,8 @@ impl Default for UserSettings {
             endpointing_ms: 500,
             utterance_end_ms: 1000,
             always_on_top: true,
+            show_in_taskbar: true,
+            minimize_to_tray: true,
             technical: TechnicalSettings::default(),
         }
     }
@@ -159,7 +165,7 @@ fn default_endpointing_ms() -> u32 {
 fn default_utterance_end_ms() -> u32 {
     1000
 }
-fn default_always_on_top() -> bool {
+fn default_enabled() -> bool {
     true
 }
 

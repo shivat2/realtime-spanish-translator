@@ -31,6 +31,41 @@ pub struct UserSettings {
     pub utterance_end_ms: u32,
     #[serde(default = "default_always_on_top")]
     pub always_on_top: bool,
+    #[serde(default)]
+    pub technical: TechnicalSettings,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TechnicalSettings {
+    pub question_source: QuestionSource,
+    pub endpointing_ms: u32,
+    pub fallback_ms: u32,
+    pub continuation_ms: u32,
+    pub pending_retention_ms: u32,
+    pub answer_depth: ReplyLength,
+}
+
+impl Default for TechnicalSettings {
+    fn default() -> Self {
+        Self {
+            question_source: QuestionSource::System,
+            endpointing_ms: 300,
+            fallback_ms: 650,
+            continuation_ms: 4_000,
+            pending_retention_ms: 15_000,
+            answer_depth: ReplyLength::Balanced,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionSource {
+    #[default]
+    System,
+    Microphone,
+    Both,
 }
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,7 +116,7 @@ pub enum Tone {
     Neutral,
     Professional,
 }
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyLength {
     #[serde(alias = "very_short")]
@@ -114,6 +149,7 @@ impl Default for UserSettings {
             endpointing_ms: 500,
             utterance_end_ms: 1000,
             always_on_top: true,
+            technical: TechnicalSettings::default(),
         }
     }
 }
@@ -178,6 +214,18 @@ mod tests {
         let value = serde_json::to_string(&UserSettings::default()).unwrap();
         let parsed: UserSettings = serde_json::from_str(&value).unwrap();
         assert_eq!(parsed.endpointing_ms, 500);
+        assert_eq!(parsed.technical.pending_retention_ms, 15_000);
+    }
+
+    #[test]
+    fn legacy_technical_settings_keep_their_extension_window() {
+        let parsed: TechnicalSettings = serde_json::from_str(r#"{"continuationMs":3000}"#).unwrap();
+        assert_eq!(parsed.continuation_ms, 3_000);
+        assert_eq!(parsed.pending_retention_ms, 15_000);
+        let custom: TechnicalSettings =
+            serde_json::from_str(r#"{"pendingRetentionMs":8000}"#).unwrap();
+        assert_eq!(custom.pending_retention_ms, 8_000);
+        assert_eq!(custom.continuation_ms, 4_000);
     }
 
     #[test]

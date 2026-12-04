@@ -3,8 +3,14 @@ use crate::{
         ActiveLogicalQuestion, ActiveRemoteRequest, AppState, ConfigurationStatus,
         ConversationTurn, RequestScope,
     },
-    audio::{devices::AudioDevice, loopback},
-    deepgram::{self, client::CompletedUtterance},
+    audio::{
+        devices, devices::AudioDevice, loopback, session::AudioStream, AudioSource, ListeningMode,
+    },
+    credentials::Provider,
+    deepgram::{
+        self,
+        client::{CompletedUtterance, StreamConfig},
+    },
     openai::{
         self,
         models::{PersonalContext, UserSettings},
@@ -92,10 +98,6 @@ impl PendingRemoteTurn {
         }
         self.generation = self.generation.wrapping_add(1);
         self.generation
-    }
-
-    fn combined(&self) -> String {
-        self.utterances.join(" ")
     }
 
     /// Returns the buffer only when this is still the current debounce timer.
@@ -294,6 +296,10 @@ pub enum ListeningStatus {
 pub struct StartListeningRequest {
     pub device_id: String,
     pub settings: UserSettings,
+    pub capture_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub mode: ListeningMode,
+    pub microphone_device_id: Option<String>,
 }
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -309,18 +315,39 @@ pub struct RegenerateRequest {
 }
 
 #[tauri::command]
-pub fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
-    crate::audio::devices::output_devices().map_err(|error| {
-        let detail = crate::audio::devices::describe_error(&error);
-        tracing::error!(error = %detail, "Windows output-device enumeration failed");
-        detail
-    })
+pub async fn get_audio_devices(source: Option<AudioSource>) -> Result<Vec<AudioDevice>, String> {
+    tokio::task::spawn_blocking(move || devices::enumerate(source.unwrap_or(AudioSource::System)))
+        .await
+        .map_err(|error| format!("Audio device enumeration failed: {error}"))?
+        .map_err(|error| devices::describe_error(&error))
 }
 #[tauri::command]
-pub async fn get_configuration_status(
-    state: State<'_, Arc<AppState>>,
-) -> Result<ConfigurationStatus, String> {
-    Ok(state.configuration.clone())
+pub async fn get_configuration_status() -> Result<ConfigurationStatus, String> {
+    tokio::task::spawn_blocking(ConfigurationStatus::read)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn store_provider_key(provider: Provider) -> Result<ConfigurationStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        provider.store_environment_key()?;
+        Ok(ConfigurationStatus::read())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error: anyhow::Error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn remove_provider_key(provider: Provider) -> Result<ConfigurationStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        provider.remove_stored_key()?;
+        Ok(ConfigurationStatus::read())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error: anyhow::Error| error.to_string())
 }
 #[tauri::command]
 pub async fn get_listening_status(
@@ -333,86 +360,146 @@ pub async fn get_listening_status(
 pub async fn start_listening(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    technical: State<'_, crate::technical::Handle>,
     request: StartListeningRequest,
 ) -> Result<StartListeningResult, String> {
-    if !state.configuration.deepgram_available {
-        return Err(
-            "DEEPGRAM_API_KEY is missing. Add it to your local .env file before listening.".into(),
-        );
-    }
     if request.device_id.trim().is_empty() {
         return Err("Select a Windows output device before listening.".into());
     }
-    stop_current(&state).await;
+    if request
+        .microphone_device_id
+        .as_ref()
+        .is_some_and(|id| id.trim().is_empty() || request.mode != ListeningMode::Technical)
+    {
+        return Err("Select a microphone in Technical English mode before enabling it.".into());
+    }
+    if request.mode == ListeningMode::Technical
+        && request.settings.technical.question_source
+            == crate::openai::models::QuestionSource::Microphone
+        && request.microphone_device_id.is_none()
+    {
+        return Err("Select a microphone before starting microphone-triggered questions.".into());
+    }
+    let (deepgram_key, openai_available) = tokio::task::spawn_blocking(|| {
+        Provider::Deepgram
+            .key()
+            .map(|key| (key, Provider::OpenAi.key().is_ok()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    let technical_mode = request.mode == ListeningMode::Technical;
+    let timing = &request.settings.technical;
+    let transcription = StreamConfig {
+        key: deepgram_key.into(),
+        requested_endpointing_ms: if technical_mode {
+            timing.endpointing_ms
+        } else {
+            request.settings.endpointing_ms
+        },
+        requested_utterance_end_ms: request.settings.utterance_end_ms,
+        endpointing_ms: if technical_mode {
+            timing.endpointing_ms.clamp(100, 3_000)
+        } else {
+            request.settings.endpointing_ms
+        },
+        utterance_end_ms: if technical_mode {
+            request.settings.utterance_end_ms.max(1_000)
+        } else {
+            request.settings.utterance_end_ms
+        },
+        fallback_ms: if technical_mode {
+            timing.fallback_ms.clamp(250, 5_000)
+        } else {
+            request.settings.utterance_end_ms
+        },
+    };
+    let mut session = state.cancellation.lock().await;
+    if let Some(cancel) = session.take() {
+        cancel.cancel();
+    }
     let display_generation = advance_display_generation(&state, "new listening session").await;
     *state.settings.lock().await = request.settings.clone();
     *state.status.lock().await = ListeningStatus::Connecting;
-    app.emit("status-changed", serde_json::json!({"status":"connecting", "message":"Starting WASAPI loopback and Deepgram", "displayGeneration": display_generation})).map_err(|error| error.to_string())?;
     let cancel = CancellationToken::new();
-    *state.cancellation.lock().await = Some(cancel.clone());
-    let (frame_tx, frame_rx) = mpsc::channel::<Vec<u8>>(32);
-    let (utterance_tx, utterance_rx) = mpsc::channel::<CompletedUtterance>(8);
-    let (remote_turn_tx, remote_turn_rx) = mpsc::channel::<RemoteTurn>(8);
-    let capture_app = app.clone();
-    let capture_cancel = cancel.clone();
-    let capture_generation = display_generation;
-    let device_id = request.device_id.clone();
-    std::thread::Builder::new()
-        .name("wasapi-loopback".into())
-        .spawn(move || {
-            tracing::info!("WASAPI capture thread started");
-            let mut last_level = std::time::Instant::now();
-            let outcome =
-                loopback::run_loopback(&device_id, capture_cancel, None, |frame, level| {
-                    if last_level.elapsed() >= Duration::from_millis(50) {
-                        let _ = capture_app.emit("audio-level", level);
-                        last_level = std::time::Instant::now();
-                    }
-                    if frame_tx.try_send(frame).is_err() {
-                        tracing::warn!(
-                            "audio channel full; dropping a capture frame to retain bounded memory"
-                        );
-                    }
-                });
-            match outcome {
-                Ok(format) => {
-                    let _ = capture_app.emit(
-                        "capture-format",
-                        serde_json::json!({"format":format.to_string(), "displayGeneration": capture_generation}),
-                    );
-                }
-                Err(error) => {
-                    let detail = crate::audio::devices::describe_error(&error);
-                    tracing::error!(error = %detail, "WASAPI capture failed");
-                    let _ =
-                        capture_app.emit("capture-error", serde_json::json!({"message":detail, "displayGeneration": capture_generation}));
-                }
-            }
-        })
-        .map_err(|error| format!("Could not start WASAPI capture thread: {error}"))?;
-    let state_copy = state.inner().clone();
-    let worker_app = app.clone();
-    tokio::spawn(aggregate_remote_turns(
-        utterance_rx,
-        remote_turn_tx,
-        state.inner().clone(),
-        state.generation_updates.subscribe(),
+    *session = Some(cancel.clone());
+    let capture_id = request.capture_id.unwrap_or_else(uuid::Uuid::new_v4);
+    if technical_mode {
+        if let Some(knowledge) = app.try_state::<crate::knowledge::Knowledge>() {
+            let knowledge = knowledge.inner().clone();
+            tokio::spawn(async move {
+                knowledge.log_configuration(capture_id).await;
+            });
+        }
+    }
+    technical.set_capture((technical_mode && openai_available).then_some(
+        crate::technical::Capture {
+            id: capture_id,
+            question_source: timing.question_source,
+            continuation: Duration::from_millis(timing.continuation_ms.clamp(500, 15_000).into()),
+            pending_retention: Duration::from_millis(
+                timing.pending_retention_ms.clamp(1_000, 60_000).into(),
+            ),
+            depth: timing.answer_depth,
+        },
     ));
-    tokio::spawn(process_remote_turns(worker_app, state_copy, remote_turn_rx));
-    tokio::spawn(deepgram::client::stream(
-        app,
-        frame_rx,
-        utterance_tx,
-        request.settings,
-        cancel,
-        state.generation_updates.subscribe(),
-    ));
+    let utterances = if request.mode == ListeningMode::Spanish {
+        let (utterance_tx, utterance_rx) = mpsc::channel::<CompletedUtterance>(8);
+        let (remote_turn_tx, remote_turn_rx) = mpsc::channel::<RemoteTurn>(8);
+        tokio::spawn(aggregate_remote_turns(
+            utterance_rx,
+            remote_turn_tx,
+            state.inner().clone(),
+            state.generation_updates.subscribe(),
+        ));
+        tokio::spawn(process_remote_turns(
+            app.clone(),
+            state.inner().clone(),
+            remote_turn_rx,
+        ));
+        Some(utterance_tx)
+    } else if openai_available {
+        Some(technical.turns.clone())
+    } else {
+        None
+    };
+    let inputs = std::iter::once((AudioSource::System, request.device_id)).chain(
+        request
+            .microphone_device_id
+            .map(|id| (AudioSource::Microphone, id)),
+    );
+    for (source, device_id) in inputs {
+        let stream = AudioStream {
+            capture_id,
+            source,
+            mode: request.mode,
+        };
+        let source_cancel = cancel.child_token();
+        let frames = stream.start_capture(app.clone(), device_id, source_cancel.clone());
+        tokio::spawn(deepgram::client::stream(
+            app.clone(),
+            stream,
+            frames,
+            utterances.clone(),
+            transcription.clone(),
+            source_cancel,
+            state.generation_updates.subscribe(),
+        ));
+    }
     Ok(StartListeningResult { display_generation })
 }
 
 #[tauri::command]
-pub async fn stop_listening(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    stop_current(&state).await;
+pub async fn stop_listening(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    technical: State<'_, crate::technical::Handle>,
+) -> Result<(), String> {
+    let mut session = state.cancellation.lock().await;
+    technical.set_capture(None);
+    if let Some(cancel) = session.take() {
+        cancel.cancel();
+    }
     *state.status.lock().await = ListeningStatus::Idle;
     let display_generation = current_display_generation(&state).await;
     let _ = app.emit(
@@ -421,16 +508,18 @@ pub async fn stop_listening(app: AppHandle, state: State<'_, Arc<AppState>>) -> 
     );
     Ok(())
 }
-async fn stop_current(state: &Arc<AppState>) {
-    if let Some(cancel) = state.cancellation.lock().await.take() {
-        cancel.cancel();
-    }
-}
-
 #[tauri::command]
-pub async fn debug_capture_wav(app: AppHandle, device_id: String) -> Result<String, String> {
+pub async fn debug_capture_wav(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+) -> Result<String, String> {
     if device_id.trim().is_empty() {
         return Err("Select a Windows output device for the WAV test.".into());
+    }
+    let session = state.cancellation.lock().await;
+    if session.is_some() {
+        return Err("Stop listening before running the WAV test.".into());
     }
     let directory = app
         .path()
@@ -445,11 +534,14 @@ pub async fn debug_capture_wav(app: AppHandle, device_id: String) -> Result<Stri
             tracing::info!("WASAPI diagnostic capture thread started");
             let result = (|| -> Result<_> {
                 let mut pcm = Vec::new();
-                loopback::run_loopback(
+                loopback::run_capture(
+                    AudioSource::System,
                     &device_id,
                     CancellationToken::new(),
                     Some(Duration::from_secs(5)),
-                    |frame, _| pcm.extend(frame),
+                    800,
+                    |_| {},
+                    |frame, _, _| pcm.extend(frame),
                 )?;
                 std::fs::write(&path, loopback::wav_bytes(&pcm))
                     .context("Could not write loopback diagnostic WAV")?;
@@ -520,7 +612,7 @@ async fn aggregate_remote_turns(
             },
             utterance = receiver.recv() => match utterance {
                 Some(utterance) => {
-                    tracing::info!(utterance_id = %utterance.id, completed_at_unix_ms = utterance.completed_at_unix_ms, display_generation = utterance.display_generation, text = %utterance.text, "Completed Deepgram utterance received");
+                    tracing::info!(utterance_id = %utterance.id, completed_at_unix_ms = utterance.completed_at_unix_ms, display_generation = utterance.display_generation, "Completed Deepgram utterance received");
                     if utterance.display_generation != display_generation {
                         tracing::info!(utterance_id = %utterance.id, utterance_generation = utterance.display_generation, current_generation = display_generation, reason = "completed utterance belongs to an older listening session", "Completed utterance discarded");
                         continue;
@@ -531,7 +623,7 @@ async fn aggregate_remote_turns(
                         utterance.completed_at_unix_ms,
                         utterance.display_generation,
                     );
-                    tracing::debug!(generation, pending_text = %pending.combined(), "Pending remote-turn buffer updated");
+                    tracing::debug!(generation, "Pending remote-turn buffer updated");
                     timer = Some((generation, Box::pin(tokio::time::sleep(REMOTE_TURN_DEBOUNCE))));
                     tracing::debug!(generation, debounce_ms = REMOTE_TURN_DEBOUNCE.as_millis(), "Remote-turn debounce timer restarted");
                 }
@@ -583,7 +675,6 @@ async fn flush_remote_turn(
     };
     tracing::info!(
         turn_id = %turn.id,
-        text = %turn.text,
         reason,
         completed_at_unix_ms = turn.completed_at_unix_ms,
         debounce_duration_ms = turn.completed_at.elapsed().as_millis(),
@@ -664,9 +755,6 @@ async fn process_request(
     add_remote_turn: bool,
     transcript_completed_at: Option<std::time::Instant>,
 ) -> Result<()> {
-    if !state.configuration.openai_available {
-        anyhow::bail!("OPENAI_API_KEY is missing. Add it to your local .env file to generate translations and replies.");
-    }
     if !is_current_request(&state, &launch.scope).await {
         tracing::info!(
             request_revision = launch.scope.revision,
@@ -918,13 +1006,8 @@ async fn begin_remote_request(
                 continuation = true,
                 continuation_elapsed_ms = elapsed_ms,
                 logical_question_age_ms = completed_at_ms.saturating_sub(logical.first_completed_at_ms),
-                previous_combined_text = %previous_combined_text.as_deref().unwrap_or_default(),
-                parent_question = %previous_combined_text.as_deref().unwrap_or_default(),
-                raw_segment = %semantic.raw_segment,
-                semantic_segment = %semantic.semantic_segment,
                 stt_correction_applied = semantic.stt_correction_applied,
                 correction_reason = semantic.correction_reason.unwrap_or("none"),
-                new_combined_text = %logical.combined_text,
                 reason = decision.reason,
                 logical_question_id = %logical.id,
                 "Dependent Deepgram segment attached to active logical question"
@@ -945,13 +1028,8 @@ async fn begin_remote_request(
             tracing::info!(
                 continuation = false,
                 continuation_elapsed_ms = elapsed_ms,
-                previous_combined_text = %logical.combined_text,
-                parent_question = %logical.combined_text,
-                raw_segment = %semantic.raw_segment,
-                semantic_segment = %semantic.semantic_segment,
                 stt_correction_applied = semantic.stt_correction_applied,
                 correction_reason = semantic.correction_reason.unwrap_or("none"),
-                new_combined_text = %question.combined_text,
                 reason = decision.reason,
                 "New independent Deepgram question replaced active logical question"
             );
@@ -1000,7 +1078,6 @@ async fn begin_remote_request(
         continuation,
         continuation_elapsed_ms,
         logical_question_id = %requests.active_logical_question.as_ref().expect("logical question assigned above").id,
-        text = %source,
         "OpenAI request revision assigned"
     );
     Some(RequestLaunch {
@@ -1115,10 +1192,11 @@ pub async fn clear_conversation(
     state: State<'_, Arc<AppState>>,
 ) -> Result<ClearConversationResult, String> {
     tracing::info!("Clear requested");
+    let session = state.cancellation.lock().await;
     let display_generation = advance_display_generation(&state, "Clear requested").await;
     state.remote_conversation.lock().await.clear();
     state.confirmed_user_turns.lock().await.clear();
-    let status = if state.cancellation.lock().await.is_some() {
+    let status = if session.is_some() {
         ListeningStatus::Listening
     } else {
         ListeningStatus::Idle

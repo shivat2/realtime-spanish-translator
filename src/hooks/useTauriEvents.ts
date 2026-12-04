@@ -5,7 +5,7 @@ export function useTauriEvents<T>(name: string, handler: (payload: T) => void) {
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
-    listen<T>(name, event => handler(event.payload)).then(value => {
+    listen<T>(name, event => { if (active) handler(event.payload); }).then(value => {
       if (active) unlisten = value;
       else value();
     });

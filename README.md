@@ -1,6 +1,6 @@
-# Spanish Call Assistant
+# Technical Call Assistant
 
-Spanish Call Assistant is a private Windows desktop companion for calls. It captures **all audio playing through a selected Windows output device** using WASAPI loopback, shows a live Spanish transcript, translates completed utterances, and suggests a concise Spanish reply. It does not record audio during normal operation; the optional WAV diagnostic exists only to verify loopback capture.
+Technical Call Assistant is a private Windows desktop companion for technical meetings and interviews where AI assistance is authorized. **Technical English** shows a live transcript with separate labels for the selected Windows output and optional microphone. **Spanish assistant** shows a live Spanish transcript, translates completed turns and suggests Spanish replies. Normal capture stays in memory, and the explicit WAV diagnostic writes a local test file.
 
 ## Prerequisites
 
@@ -9,17 +9,19 @@ Spanish Call Assistant is a private Windows desktop companion for calls. It capt
 - Microsoft C++ Build Tools, including the MSVC x64/x86 compiler and a Windows SDK
 - Microsoft Edge WebView2 Runtime (normally already installed on Windows 10/11)
 
-This machine has Node.js, npm, and Rust MSVC installed. The initial audit did not find an active `cl.exe` compiler or the WebView2 Runtime registry entry, so install/repair the last two before running the desktop window if necessary.
+The [test guide](docs/testing.md) records verified Windows builds and runtime checks.
 
 ## API keys
 
-Create a Deepgram API key from the Deepgram console with live transcription access, and an OpenAI API key from the OpenAI API dashboard. Copy the example file locally and fill it in:
+Create a Deepgram API key with live transcription access and an OpenAI API key from the OpenAI API dashboard. If you need a new `.env`, copy the example file and fill it in.
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-`DEEPGRAM_API_KEY` is required to start live transcription. `OPENAI_API_KEY` is required to translate and generate replies. `OPENAI_MODEL` defaults in the example to `gpt-5.6-luna`, a current low-latency model choice; you can change it to any compatible Responses API model. `.env` is ignored by Git and is read only by Rust.
+`DEEPGRAM_API_KEY` enables live transcription. `DEEPGRAM_MODEL` defaults to Nova-3. Set `OPENAI_API_KEY` to enable Spanish and technical replies, and set `OPENAI_MODEL` to override the Responses API model. Technical English also accepts `OPENAI_TECHNICAL_MODEL`, `OPENAI_TECHNICAL_FAST_MODEL`, and `OPENAI_TECHNICAL_REASONING_MODEL`. See [model precedence and latency measurements](docs/performance.md).
+
+Rust reads the ignored local `.env` file. To store a configured key in Windows Credential Manager, open **Settings → Provider API keys** and click **Save** for that provider. Environment values take precedence while they are present. To switch to the stored copy, remove the entry from your local `.env` and process environment, then restart the app.
 
 ## Install, run, and build
 
@@ -42,7 +44,11 @@ npm run tauri build
 4. Click **Start listening**. Confirm the level meter moves, then confirm interim Spanish text appears.
 5. Stop listening. The transcript stays visible. With both API keys configured, completed utterances should show an English translation and suggested reply.
 
-The first version deliberately captures all audio from the selected output endpoint, including application sounds and notifications; it does not isolate Zoom yet.
+System audio includes all sound from the selected output, including notifications. Deepgram receives audio for transcription. OpenAI receives transcript text for translations and replies.
+
+To verify Technical English, select the mode and choose a microphone or leave it **Off**. Play English technical speech through the selected output and speak into the microphone. Use headphones to reduce playback leaking into the microphone. Check the separate meters and the **System** and **Microphone** labels. **Stop listening** stops both sources.
+
+With OpenAI configured, select **Technical English** and enter a manual question or play an English question over the selected output. The answer streams Markdown as it arrives. The automatic source defaults to system audio, and can also be set to microphone or both. The answer panel includes cancellation, regeneration, and latency diagnostics.
 
 ## Troubleshooting
 

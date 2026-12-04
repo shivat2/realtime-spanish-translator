@@ -1,14 +1,36 @@
-import type { PersonalContext, UserSettings } from "../types";
+import type { ReactNode } from "react";
+import type { PersonalContext, TechnicalSettings, UserSettings } from "../types";
 
 const CONTEXT_LIMIT = 2500;
 const fields: Array<[keyof PersonalContext, string, string]> = [
   ["name", "Name", ""], ["cityOrRegion", "City or region", ""], ["fieldOfStudy", "Field of study", ""], ["jobOrCareerGoal", "Job or career goal", ""], ["dietaryPreferences", "Dietary preferences", ""], ["hobbies", "Hobbies", ""], ["familyOrPets", "Family or pets", ""], ["exerciseHabits", "Exercise habits", ""], ["travelExperiences", "Travel experiences", ""], ["futureGoals", "Future goals", ""], ["otherFacts", "Other facts", ""]
 ];
-export function SettingsPanel({ settings, onChange, onSave, onClose, onResetPersonalContext }: { settings: UserSettings; onChange: (value: UserSettings) => void; onSave: () => void; onClose: () => void; onResetPersonalContext: () => void }) {
+export function SettingsPanel({ settings, onChange, onSave, onClose, onResetPersonalContext, children }: { settings: UserSettings; onChange: (value: UserSettings) => void; onSave: () => void; onClose: () => void; onResetPersonalContext: () => void; children?: ReactNode }) {
   const update = <K extends keyof UserSettings>(key: K, value: UserSettings[K]) => onChange({ ...settings, [key]: value });
+  const updateTiming = (key: "endpointingMs" | "fallbackMs" | "continuationMs" | "pendingRetentionMs", value: string) =>
+    update("technical", { ...settings.technical, [key]: Number(value) });
   const used = Object.values(settings.personalContext).join("").length;
   const updateContext = (key: keyof PersonalContext, value: string) => { const existing = settings.personalContext[key]; const nextLength = used - existing.length + value.length; if (nextLength <= CONTEXT_LIMIT) update("personalContext", { ...settings.personalContext, [key]: value }); };
   return <aside className="settings"><div className="panel-heading"><div className="section-title">Settings</div><button onClick={onClose}>×</button></div>
+    {children}
+    <h2 className="section-title">Technical audio timing</h2>
+    <label>Technical speech endpoint (ms)<input type="number" min="100" max="3000" value={settings.technical.endpointingMs}
+      onChange={event => updateTiming("endpointingMs", event.target.value)} /></label>
+    <label>Technical fallback silence (ms)<input type="number" min="250" max="5000" value={settings.technical.fallbackMs}
+      onChange={event => updateTiming("fallbackMs", event.target.value)} /></label>
+    <label>Extend a committed question within (ms)<input type="number" min="500" max="15000" value={settings.technical.continuationMs}
+      onChange={event => updateTiming("continuationMs", event.target.value)} /></label>
+    <label>Keep an incomplete question for (ms)<input type="number" min="1000" max="60000" value={settings.technical.pendingRetentionMs}
+      onChange={event => updateTiming("pendingRetentionMs", event.target.value)} /></label>
+    <label>Technical answer depth
+      <select value={settings.technical.answerDepth} onChange={event => update("technical", {
+        ...settings.technical, answerDepth: event.target.value as TechnicalSettings["answerDepth"],
+      })}>
+        <option value="brief">Brief</option>
+        <option value="balanced">Balanced</option>
+        <option value="detailed">Detailed</option>
+      </select>
+    </label>
     <label>Mode<select value={settings.mode} onChange={e => update("mode", e.target.value as UserSettings["mode"])}><option value="conversation">Conversation</option><option value="interview">Interview</option><option value="long_form">Long-form</option></select></label>
     <label>Spanish level<select value={settings.personalContext.spanishLevel} onChange={e => updateContext("spanishLevel", e.target.value)}><option value="">Not specified</option><option value="first-semester">First semester</option><option value="third-semester">Third semester / intermediate</option><option value="advanced">Advanced</option></select></label>
     <label>Preferred answer length<select value={settings.replyLength} onChange={e => update("replyLength", e.target.value as UserSettings["replyLength"])}><option value="brief">Brief</option><option value="balanced">Balanced</option><option value="detailed">Detailed</option></select></label>

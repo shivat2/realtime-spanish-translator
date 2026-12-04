@@ -1,3 +1,4 @@
+use crate::credentials::{CredentialStatus, Provider};
 use crate::{commands::ListeningStatus, openai::models::UserSettings};
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{watch, Mutex};
@@ -9,6 +10,21 @@ use uuid::Uuid;
 pub struct ConfigurationStatus {
     pub deepgram_available: bool,
     pub openai_available: bool,
+    pub deepgram_credential: CredentialStatus,
+    pub openai_credential: CredentialStatus,
+}
+
+impl ConfigurationStatus {
+    pub fn read() -> Self {
+        let deepgram_credential = Provider::Deepgram.status();
+        let openai_credential = Provider::OpenAi.status();
+        Self {
+            deepgram_available: deepgram_credential.available(),
+            openai_available: openai_credential.available(),
+            deepgram_credential,
+            openai_credential,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -33,7 +49,6 @@ pub struct AppState {
     /// advances it once and notifies every long-lived pipeline task so it can
     /// discard task-local state without restarting capture.
     pub generation_updates: watch::Sender<u64>,
-    pub configuration: ConfigurationStatus,
 }
 
 impl AppState {
@@ -48,12 +63,6 @@ impl AppState {
             cancellation: Mutex::new(None),
             remote_requests: Mutex::new(RemoteRequestState::default()),
             generation_updates,
-            configuration: ConfigurationStatus {
-                deepgram_available: std::env::var("DEEPGRAM_API_KEY")
-                    .is_ok_and(|v| !v.trim().is_empty()),
-                openai_available: std::env::var("OPENAI_API_KEY")
-                    .is_ok_and(|v| !v.trim().is_empty()),
-            },
         })
     }
 }

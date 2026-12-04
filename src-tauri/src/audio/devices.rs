@@ -1,11 +1,11 @@
-use anyhow::{anyhow, Context, Result};
-use std::thread;
+use super::AudioSource;
+use anyhow::{anyhow, ensure, Context, Result};
 use windows::{
-    core::{Error as WindowsError, GUID, HRESULT, PCWSTR},
+    core::{Error as WindowsError, Interface, GUID, HRESULT, PCWSTR},
     Win32::{
         Media::Audio::{
-            eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-            DEVICE_STATE_ACTIVE,
+            eCapture, eConsole, eRender, EDataFlow, IMMDevice, IMMDeviceEnumerator, IMMEndpoint,
+            MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
         },
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -22,6 +22,15 @@ pub struct AudioDevice {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+}
+
+impl AudioSource {
+    fn data_flow(self) -> EDataFlow {
+        match self {
+            Self::System => eRender,
+            Self::Microphone => eCapture,
+        }
+    }
 }
 
 pub(crate) struct ComApartment;
@@ -55,39 +64,21 @@ impl Drop for ComApartment {
     }
 }
 
-pub fn output_devices() -> Result<Vec<AudioDevice>> {
-    let thread = thread::Builder::new()
-        .name("audio-device-enumeration".into())
-        .spawn(|| {
-            tracing::info!("audio-device enumeration thread started");
-            output_devices_on_com_thread()
-        })
-        .context("Could not start the audio-device enumeration thread")?;
-    thread
-        .join()
-        .map_err(|_| anyhow!("Audio-device enumeration thread panicked"))?
-}
-
-/// Enumerates only serializable Rust data, so no COM interface can escape its MTA thread.
-fn output_devices_on_com_thread() -> Result<Vec<AudioDevice>> {
+/// Run on a blocking worker, returning only plain Rust data across threads.
+pub fn enumerate(source: AudioSource) -> Result<Vec<AudioDevice>> {
     let _com = ComApartment::init()?;
+    let flow = source.data_flow();
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .context("Could not create Windows audio device enumerator")?;
-        let default = match enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
-            Ok(device) => Some((device_id(&device)?, device_name(&device)?)),
-            Err(error) => {
-                tracing::error!(
-                    hresult = %format_windows_error(&error),
-                    "Could not identify the default Windows output device"
-                );
-                None
-            }
-        };
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(flow, eConsole)
+            .ok()
+            .and_then(|device| device_id(&device).ok());
         let collection = enumerator
-            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-            .context("Could not enumerate active Windows output devices")?;
+            .EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
+            .context("Could not enumerate active Windows audio devices")?;
         let count = collection.GetCount()?;
         let mut devices = Vec::with_capacity(count as usize);
         for index in 0..count {
@@ -95,34 +86,33 @@ fn output_devices_on_com_thread() -> Result<Vec<AudioDevice>> {
             let id = device_id(&device)?;
             devices.push(AudioDevice {
                 name: device_name(&device).unwrap_or_else(|_| id.clone()),
-                is_default: default
-                    .as_ref()
-                    .is_some_and(|(default_id, _)| id == *default_id),
+                is_default: default_id.as_ref().is_some_and(|default| id == *default),
                 id,
             });
         }
         tracing::info!(
-            active_render_devices = devices.len(),
-            "number of active render devices found"
+            ?source,
+            active_devices = devices.len(),
+            "Windows audio devices enumerated"
         );
-        if let Some((id, name)) = default {
-            tracing::info!(default_render_device_id = %id, default_render_device_name = %name, "default render device");
-        } else {
-            tracing::error!("No default render device was returned by Windows");
-        }
         Ok(devices)
     }
 }
 
-pub fn open_output_device(id: &str) -> Result<IMMDevice> {
+pub fn open_device(id: &str, source: AudioSource) -> Result<IMMDevice> {
     let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .context("Could not create Windows audio device enumerator")?;
-        enumerator
+        let device = enumerator
             .GetDevice(PCWSTR(wide.as_ptr()))
-            .context("Selected Windows output device is unavailable")
+            .context("Selected Windows audio device is unavailable")?;
+        ensure!(
+            device.cast::<IMMEndpoint>()?.GetDataFlow()? == source.data_flow(),
+            "The selected Windows device does not match the requested audio source"
+        );
+        Ok(device)
     }
 }
 
@@ -159,11 +149,9 @@ fn format_hresult(hresult: HRESULT) -> String {
 
 unsafe fn device_id(device: &IMMDevice) -> Result<String> {
     let pointer = device.GetId()?;
-    let value = pointer
-        .to_string()
-        .context("Windows output device returned an invalid ID")?;
+    let value = pointer.to_string();
     CoTaskMemFree(Some(pointer.0.cast()));
-    Ok(value)
+    value.context("Windows audio device returned an invalid ID")
 }
 
 unsafe fn device_name(device: &IMMDevice) -> Result<String> {
@@ -175,9 +163,7 @@ unsafe fn device_name(device: &IMMDevice) -> Result<String> {
         .OpenPropertyStore(STGM_READ)?
         .GetValue(&property_key)?;
     let pointer = PropVariantToStringAlloc(&value)?;
-    let name = pointer
-        .to_string()
-        .context("Windows output device returned an invalid friendly name")?;
+    let name = pointer.to_string();
     CoTaskMemFree(Some(pointer.0.cast()));
-    Ok(name)
+    name.context("Windows audio device returned an invalid friendly name")
 }

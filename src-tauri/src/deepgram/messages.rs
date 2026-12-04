@@ -9,11 +9,12 @@ pub enum DeepgramMessage {
         duration: f64,
     },
     SpeechStarted {},
-    UtteranceEnd {},
-    Metadata {},
-    Error {
-        description: Option<String>,
+    UtteranceEnd {
+        #[serde(default)]
+        last_word_end: Option<f64>,
     },
+    Metadata {},
+    Error {},
     #[serde(other)]
     Unknown,
 }
@@ -24,4 +25,17 @@ pub struct Channel {
 #[derive(Debug, serde::Deserialize)]
 pub struct Alternative {
     pub transcript: String,
+    #[serde(default)]
+    pub words: Vec<Word>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct Word {
+    #[serde(default)]
+    pub start: Option<f64>,
+    pub end: f64,
+    #[serde(default)]
+    pub word: String,
+    #[serde(default)]
+    pub punctuated_word: Option<String>,
 }
